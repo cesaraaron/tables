@@ -965,6 +965,70 @@ fn workbook_sheets_group_select_and_delete_together() {
     assert!(w.rt.state.selected_tables.is_empty());
 }
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "workbooks"))]
+#[test]
+fn opening_a_workbook_does_not_save_until_cmd_s() {
+    let mut w = Window::open();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.xlsx");
+    w.rt.update(|app, tx| app.open_path(&path, tx));
+    w.frames(2);
+    let (first, second) = (w.rt.state.docs[0].id.clone(), w.rt.state.docs[1].id.clone());
+    // Just opened: unsaved, dotted on the sheet and its group — and edits
+    // before the first save do not change that.
+    assert!(w.rt.state.doc().unsaved_import);
+    assert!(w.rt.find(&format!("unsaved-{first}")).is_some());
+    assert!(w.rt.find("group-unsaved-sample").is_some());
+    w.rt.update(|app, tx| app.change(tx, |s| s.enter(pos("A2"), "43")));
+    assert!(w.rt.state.doc().unsaved_import);
+
+    // ⌘S saves the whole workbook group into Tables and clears the dots.
+    w.cmd('s');
+    w.frames(1);
+    assert!(!w.rt.state.doc().unsaved_import);
+    assert!(
+        !w.rt
+            .state
+            .docs
+            .iter()
+            .find(|d| d.id == second)
+            .expect("second sheet")
+            .unsaved_import
+    );
+    assert!(w.rt.find(&format!("unsaved-{first}")).is_none());
+    assert!(w.rt.find("group-unsaved-sample").is_none());
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "workbooks"))]
+#[test]
+fn unsaved_imports_vanish_on_relaunch_saved_ones_stay() {
+    let dir = std::env::temp_dir().join(format!("tables-unsaved-{}", std::process::id()));
+    let path = dir.join("prefs.json");
+    std::fs::create_dir_all(&dir).unwrap();
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let mut tx = rune::Tx::default();
+    let mut app = App::with(Prefs::at(&path));
+    app.open_path(&fixtures.join("sample.xlsx"), &mut tx);
+    app.open_path(&fixtures.join("sample.csv"), &mut tx);
+    assert!(app.docs.iter().any(|d| d.title == "sample – Data Sheet"));
+    // Even a flush attempt writes nothing for unsaved imports.
+    app.poll(0.0, &mut tx);
+    app.save();
+    // ⌘S saves only the open table here (the CSV, its own group of one).
+    app.explicit_save(&mut tx);
+
+    let app = App::with(Prefs::at(&path));
+    assert!(
+        app.docs.iter().any(|d| d.title == "sample"),
+        "the saved CSV table stays"
+    );
+    assert!(
+        !app.docs.iter().any(|d| d.title.starts_with("sample –")),
+        "the unsaved workbook sheets are gone"
+    );
+    assert!(app.docs.iter().all(|d| !d.unsaved_import));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn sheets_imported_before_groups_adopt_their_title_prefix() {
     // Tables saved by the earlier import have "Book – Sheet" titles and no
@@ -999,6 +1063,64 @@ fn sheets_imported_before_groups_adopt_their_title_prefix() {
     // A lone "A – B" title is somebody's table name, not a workbook.
     assert_eq!(group("Solo – Only"), None);
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "workbooks"))]
+#[test]
+fn deleted_tables_select_recover_and_purge_together() {
+    let mut w = Window::open();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.xlsx");
+    w.rt.update(|app, tx| app.open_path(&path, tx));
+    w.frames(2);
+    let (first, second) = (w.rt.state.docs[0].id.clone(), w.rt.state.docs[1].id.clone());
+    let before = w.rt.state.docs.len();
+    // Save the import so the deletions below are ordinary tables, then
+    // select both sheets and delete them together.
+    w.cmd('s');
+    w.rt.update(|app, _| {
+        app.toggle_table(&second.clone());
+        app.toggle_table(&first.clone());
+    });
+    w.press(Key::Delete, Mods::NONE);
+    assert_eq!(w.rt.state.docs.len(), before - 2);
+    assert!(w.rt.state.deleted.iter().any(|g| g.doc.id == first));
+    assert!(w.rt.state.deleted.iter().any(|g| g.doc.id == second));
+
+    // In Recently Deleted the same selection machinery applies: ⌘A takes
+    // every visible deleted table, and the pill recovers them together.
+    w.rt.update(|app, tx| {
+        app.command("deleted", tx);
+    });
+    w.frames(2);
+    assert!(w.rt.state.showing_deleted);
+    w.rt.update(|app, _| app.toggle_table(&second.clone()));
+    w.frames(1);
+    assert!(w.rt.find("selection-pill").is_some());
+    assert!(w.rt.find("recover-selected").is_some());
+    w.cmd('a');
+    assert_eq!(w.rt.state.selected_tables.len(), 2);
+    w.click("recover-selected");
+    assert!(w.rt.state.docs.iter().any(|d| d.id == first));
+    assert!(w.rt.state.docs.iter().any(|d| d.id == second));
+    assert!(w.rt.state.selected_tables.is_empty());
+
+    // Deleting them again and pressing ⌫ there purges both for good
+    // (headless, where no confirmation dialog can show).
+    w.rt.update(|app, _| {
+        app.toggle_table(&second.clone());
+        app.toggle_table(&first.clone());
+    });
+    w.press(Key::Delete, Mods::NONE);
+    w.rt.update(|app, tx| {
+        app.command("deleted", tx);
+    });
+    w.rt.update(|app, _| {
+        app.toggle_table(&second.clone());
+        app.toggle_table(&first.clone());
+    });
+    w.press(Key::Delete, Mods::NONE);
+    assert!(w.rt.state.deleted.is_empty());
+    assert!(!w.rt.state.docs.iter().any(|d| d.id == first));
 }
 
 #[cfg(not(target_arch = "wasm32"))]

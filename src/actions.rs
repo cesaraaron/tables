@@ -72,7 +72,7 @@ impl App {
         if let Key::Command(c) = &ev.key {
             // With a sidebar selection, ⌘A selects every visible table
             // instead of every cell; Esc (below) leaves that mode.
-            if *c == 'a' && !shift && !self.showing_deleted && !self.selected_tables.is_empty() {
+            if *c == 'a' && !shift && !self.selected_tables.is_empty() {
                 self.select_all_tables();
                 return true;
             }
@@ -81,6 +81,7 @@ impl App {
                 ('o', false) => "import",
                 (',', _) => "settings",
                 ('\\', _) | ('/', _) => "sidebar",
+                ('s', false) => "save",
                 ('f', false) => "find",
                 ('g', false) => "find-next",
                 ('g', true) => "find-prev",
@@ -114,8 +115,9 @@ impl App {
             return false;
         }
         // ⌘↑/⌘↓ walk the sidebar's tables (⇧⌘ extends the selection) instead
-        // of jumping around the grid, when the sidebar is showing normal tables.
-        if cmd && !self.showing_deleted {
+        // of jumping around the grid — in Recently Deleted they walk those
+        // tables' selection instead of opening anything.
+        if cmd {
             match &ev.key {
                 Key::Up => {
                     self.move_table(-1, shift, tx);
@@ -144,10 +146,8 @@ impl App {
             Key::Enter | Key::Function(2) => self.begin_edit(Place::Cell, None, tx),
             Key::Tab => self.next_col(shift, tx),
             // With a sidebar selection, ⌫ deletes those tables (to Recently
-            // Deleted); with none, it clears the active cells as always.
-            Key::Backspace | Key::Delete
-                if !self.showing_deleted && !self.selected_tables.is_empty() =>
-            {
+            // Deleted, or purges them there); with none, it clears cells.
+            Key::Backspace | Key::Delete if !self.selected_tables.is_empty() => {
                 self.delete_selected(tx);
             }
             Key::Backspace | Key::Delete => return self.command("clear", tx),
@@ -259,6 +259,11 @@ impl App {
             "currency" => self.format(Format::Currency, tx),
             "percent" => self.format(Format::Percent, tx),
             "date" => self.format(Format::Date, tx),
+            "date-short" => self.format(Format::DateShort, tx),
+            "date-long" => self.format(Format::DateLong, tx),
+            "date-iso" => self.format(Format::DateIso, tx),
+            "time" => self.format(Format::Time, tx),
+            "datetime" => self.format(Format::DateTime, tx),
             "text" => self.format(Format::Text, tx),
             "more-decimals" => self.decimals(1, tx),
             "fewer-decimals" => self.decimals(-1, tx),
@@ -282,6 +287,7 @@ impl App {
                     Pos::new(r.min.col, active.row),
                 );
             }
+            "save" => self.explicit_save(tx),
             "today" => self.stamp(false, tx),
             "now" => self.stamp(true, tx),
             "copy-above" => self.copy_above(tx),
@@ -657,6 +663,8 @@ impl App {
         }
         sheet.header = true;
         self.new_doc(&file_stem(path), sheet, tx);
+        // Opening a file persists nothing until ⌘S (see `explicit_save`).
+        self.doc_mut().unsaved_import = true;
     }
 
     /// Opens a workbook off the main thread, then adds its sheets as tables.
@@ -871,6 +879,11 @@ pub fn format_menu(app: &App) -> PopupMenu {
         .item(item("currency", "Currency", Format::Currency))
         .item(item("percent", "Percent", Format::Percent))
         .item(item("date", "Date", Format::Date))
+        .item(item("date-short", "Short Date", Format::DateShort))
+        .item(item("date-long", "Long Date", Format::DateLong))
+        .item(item("date-iso", "ISO Date", Format::DateIso))
+        .item(item("time", "Time", Format::Time))
+        .item(item("datetime", "Date & Time", Format::DateTime))
         .item(item("text", "Plain Text", Format::Text))
         .separator()
         .item(PopupItem::new("more-decimals", "More Decimals"))

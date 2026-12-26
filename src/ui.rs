@@ -305,10 +305,11 @@ fn sidebar(app: &App, t: &Theme, kit: &Kit, hair: f32, lights: f32) -> El {
 }
 
 /// The batch bar that appears while tables are selected in the sidebar:
-/// how many, Delete (to Recently Deleted), and Done (Esc).
+/// how many, Delete (to Recently Deleted — or, in that list, Recover the
+/// selection and purge it), and Done (Esc).
 fn selection_pill(app: &App, t: &Theme) -> Option<El> {
     let n = app.selected_tables.len();
-    if n == 0 || app.showing_deleted {
+    if n == 0 {
         return None;
     }
     let button = |key: &str, label: &str, face: Color, ink: Color, act: fn(&mut App, &mut Tx)| {
@@ -325,51 +326,60 @@ fn selection_pill(app: &App, t: &Theme) -> Option<El> {
             .on_press(act)
             .child(text(label).font(font(12.0, 600.0)).color(ink))
     };
-    Some(
-        row()
-            .key("selection-pill")
-            .role("toolbar")
-            .label("Selected tables")
-            .mx(LIST_PAD)
-            .mb(2.0)
-            .h(34.0)
-            .pl(12.0)
-            .pr(6.0)
-            .gap(6.0)
-            .items_center()
-            .radius(17.0)
-            .fill(t.panel)
-            .border(
-                if t.dark { 1.0 } else { 0.5 },
-                if t.dark {
-                    t.edge
-                } else {
-                    Color::srgba(0x0000_001F)
-                },
-            )
-            .shadow(4.0, 14.0, t.shadow)
-            .child(
-                text(format!("{n} selected"))
-                    .font(font(12.0, 600.0))
-                    .color(t.text)
-                    .grow(1.0)
-                    .min_w(0.0),
-            )
-            .child(button(
-                "delete-selected",
-                "Delete",
-                t.danger,
-                Color::srgb(0xFF_FFFF),
-                |s: &mut App, tx: &mut Tx| s.delete_selected(tx),
-            ))
-            .child(button(
-                "clear-selection",
-                "Done",
-                t.field,
-                t.text,
-                |s: &mut App, _: &mut Tx| s.clear_table_selection(),
-            )),
-    )
+    let mut pill = row()
+        .key("selection-pill")
+        .role("toolbar")
+        .label("Selected tables")
+        .mx(LIST_PAD)
+        .mb(2.0)
+        .h(34.0)
+        .pl(12.0)
+        .pr(6.0)
+        .gap(6.0)
+        .items_center()
+        .radius(17.0)
+        .fill(t.panel)
+        .border(
+            if t.dark { 1.0 } else { 0.5 },
+            if t.dark {
+                t.edge
+            } else {
+                Color::srgba(0x0000_001F)
+            },
+        )
+        .shadow(4.0, 14.0, t.shadow)
+        .child(
+            text(format!("{n} selected"))
+                .font(font(12.0, 600.0))
+                .color(t.text)
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    if app.showing_deleted {
+        pill = pill.child(button(
+            "recover-selected",
+            "Recover",
+            t.field,
+            t.text,
+            |s: &mut App, tx: &mut Tx| s.recover_selected(tx),
+        ));
+    }
+    pill = pill
+        .child(button(
+            "delete-selected",
+            "Delete",
+            t.danger,
+            Color::srgb(0xFF_FFFF),
+            |s: &mut App, tx: &mut Tx| s.delete_selected(tx),
+        ))
+        .child(button(
+            "clear-selection",
+            "Done",
+            t.field,
+            t.text,
+            |s: &mut App, _: &mut Tx| s.clear_table_selection(),
+        ));
+    Some(pill)
 }
 
 fn footer_button(
@@ -483,7 +493,8 @@ fn grouped_rows(app: &App, t: &Theme, today: f64, open: &str) -> Vec<El> {
                     .iter()
                     .filter(|&&i| app.selected_tables.contains(&app.docs[i].id))
                     .count();
-                rows.push(group_header(app, t, &name, selected, kids.len()));
+                let unsaved = kids.iter().any(|&i| app.docs[i].unsaved_import);
+                rows.push(group_header(app, t, &name, selected, kids.len(), unsaved));
                 if !app.collapsed_groups.contains(&name) {
                     for i in kids {
                         let d = &app.docs[i];
@@ -496,9 +507,17 @@ fn grouped_rows(app: &App, t: &Theme, today: f64, open: &str) -> Vec<El> {
     rows
 }
 
-/// One workbook in the list: its file name, a fold chevron, and how many of
-/// its sheets are selected, while any are. Pressing it folds or unfolds them.
-fn group_header(app: &App, t: &Theme, name: &str, selected: usize, total: usize) -> El {
+/// One workbook in the list: its file name, a fold chevron, how many of its
+/// sheets are selected while any are, and a dot while any sheet is an unsaved
+/// import. Pressing it folds or unfolds its sheets.
+fn group_header(
+    app: &App,
+    t: &Theme,
+    name: &str,
+    selected: usize,
+    total: usize,
+    unsaved: bool,
+) -> El {
     let folded = app.collapsed_groups.iter().any(|g| g == name);
     let title = name.to_string();
     let mut header = row()
@@ -536,6 +555,15 @@ fn group_header(app: &App, t: &Theme, name: &str, selected: usize, total: usize)
                 .font(font(11.0, 600.0))
                 .color(t.accent)
                 .pr(4.0),
+        );
+    }
+    if unsaved {
+        header = header.child(
+            el().key(format!("group-unsaved-{name}"))
+                .size(8.0, 8.0)
+                .radius(4.0)
+                .fill(t.accent)
+                .mx(4.0),
         );
     }
     header
@@ -673,6 +701,23 @@ fn entry(app: &App, t: &Theme, d: &Doc, open: bool, today: f64) -> El {
     } else {
         e.hover(t.hover)
     };
+    // The dot of an import nobody saved yet (⌘S): opening a file
+    // persists nothing until then, and quitting discards it.
+    let e = if d.unsaved_import {
+        row()
+            .w_full()
+            .items_center()
+            .child(e.grow(1.0).min_w(0.0))
+            .child(
+                el().key(format!("unsaved-{}", d.id))
+                    .size(8.0, 8.0)
+                    .radius(4.0)
+                    .fill(t.accent)
+                    .mx(6.0),
+            )
+    } else {
+        e
+    };
     swipeable(app, d, e)
 }
 
@@ -746,6 +791,27 @@ fn deleted_entry(app: &App, t: &Theme, d: &Doc, left_ms: i64) -> El {
     };
     let preview = preview(app, d, false);
     let (id, menu_id, key) = (d.id.clone(), d.id.clone(), format!("table-{}", d.id));
+    let selected = app.selected_tables.contains(&d.id);
+    // The title line, with a check while this table is in the selection.
+    let mut title_row = row().w_full().gap(6.0).items_center();
+    if selected {
+        title_row = title_row.child(
+            el().key(format!("selected-{}", d.id))
+                .size(16.0, 16.0)
+                .radius(8.0)
+                .fill(t.accent)
+                .center()
+                .child(icon(&icons::CHECK, 10.0).color(t.on_accent)),
+        );
+    }
+    title_row = title_row.child(
+        text(title)
+            .font(font(13.0, 600.0))
+            .color(t.text)
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0),
+    );
     let e = col()
         .key(key.clone())
         .role("button")
@@ -762,6 +828,15 @@ fn deleted_entry(app: &App, t: &Theme, d: &Doc, left_ms: i64) -> El {
                 s.swipe.close();
                 return;
             }
+            let mods = tx.mods();
+            if mods.cmd {
+                s.toggle_table(&id);
+                return;
+            }
+            if mods.shift {
+                s.select_range_to(&id);
+                return;
+            }
             let id = id.clone();
             tx.popup_menu(
                 deleted_menu(),
@@ -771,13 +846,38 @@ fn deleted_entry(app: &App, t: &Theme, d: &Doc, left_ms: i64) -> El {
                 },
             );
         })
-        .on_secondary_press(move |_: &mut App, at: PointerPress, tx: &mut Tx| {
+        .on_secondary_press(move |s: &mut App, at: PointerPress, tx: &mut Tx| {
             let id = menu_id.clone();
-            tx.popup_menu(deleted_menu(), at, move |s: &mut App, picked, tx| {
-                deleted_pick(s, &id, picked, tx);
+            if !s.selected_tables.contains(&id) {
+                s.selected_tables = vec![id.clone()];
+                s.table_anchor = Some(id.clone());
+                s.table_cursor = Some(id.clone());
+            }
+            let many = s.selected_tables.len();
+            let menu = if many > 1 {
+                PopupMenu::new()
+                    .item(PopupItem::new(
+                        "recover-selected",
+                        format!("Recover {many} Tables"),
+                    ))
+                    .separator()
+                    .item(
+                        PopupItem::new(
+                            "purge-selected",
+                            format!("Delete {many} Tables Permanently"),
+                        )
+                        .destructive(true),
+                    )
+            } else {
+                deleted_menu()
+            };
+            tx.popup_menu(menu, at, move |s: &mut App, picked, tx| match picked {
+                Some("recover-selected") => s.recover_selected(tx),
+                Some("purge-selected") => s.purge_selected(tx),
+                other => deleted_pick(s, &id, other, tx),
             });
         })
-        .child(text(title).font(font(13.0, 600.0)).color(t.text).truncate())
+        .child(title_row)
         .child(
             row()
                 .w_full()
@@ -791,6 +891,11 @@ fn deleted_entry(app: &App, t: &Theme, d: &Doc, left_ms: i64) -> El {
                         .grow(1.0),
                 ),
         );
+    let e = if selected {
+        e.fill(t.accent.alpha(0.16))
+    } else {
+        e
+    };
     swipeable(app, d, e)
 }
 
@@ -1053,6 +1158,11 @@ fn toolbar(app: &App, t: &Theme, lights: f32) -> El {
         Format::Currency => "Currency",
         Format::Percent => "Percent",
         Format::Date => "Date",
+        Format::DateShort => "Short Date",
+        Format::DateLong => "Long Date",
+        Format::DateIso => "ISO Date",
+        Format::Time => "Time",
+        Format::DateTime => "Date & Time",
         Format::Text => "Plain Text",
     };
     let format = button(t, "format", "Number Format")
@@ -1299,7 +1409,7 @@ fn summary(app: &App, t: &Theme) -> Option<El> {
     }
     let shown = |n: f64| value::display(&Value::Num(n), s.format, None);
     let mut parts = Vec::new();
-    if s.numbers > 1 && s.format != Format::Date {
+    if s.numbers > 1 && !s.format.is_date() {
         parts.push(("Sum", shown(s.sum)));
         let mean = s.sum / s.numbers as f64;
         let mean = if s.format == Format::Auto {

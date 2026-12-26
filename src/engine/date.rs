@@ -141,13 +141,41 @@ pub fn display(serial: f64) -> Option<String> {
 }
 
 /// Formats with a `TEXT` date pattern: `yyyy`, `yy`, `mmmm`, `mmm`, `mm`, `m`, `dddd`, `ddd`,
-/// `dd`, `d`.
+/// `dd`, `d`, and the time tokens `h`/`H`, `mm`/`m` as minutes right after an
+/// hour, `ss`/`s`, and `AM/PM` or `A/P`.
 pub fn pattern(serial: f64, pat: &str) -> Option<String> {
     let (y, m, d) = civil(serial)?;
-    let mut out = String::new();
+    let seconds = (serial.rem_euclid(1.0) * 86_400.0).floor() as i64;
+    let (hour, minute, second) = (seconds / 3600, (seconds / 60) % 60, seconds % 60);
+    let hour12 = (hour + 11) % 12 + 1;
     let chars: Vec<char> = pat.chars().collect();
+    let mut out = String::new();
+    let mut prev: Option<char> = None;
     let mut i = 0;
     while i < chars.len() {
+        // AM/PM & friends span several letter runs, so handle as literals here:
+        // "AM/PM" would otherwise read M as the month.
+        if chars[i].eq_ignore_ascii_case(&'a') {
+            let rest: String = chars[i..].iter().collect();
+            let ampm = rest
+                .to_ascii_uppercase()
+                .strip_prefix("AM/PM")
+                .map(|_| (5, if hour < 12 { "AM" } else { "PM" }));
+            let ap = rest
+                .to_ascii_uppercase()
+                .strip_prefix("A/P")
+                .map(|_| (3, if hour < 12 { "A" } else { "P" }));
+            if let Some((len, shown)) = ampm.or(ap) {
+                if chars[i].is_ascii_lowercase() {
+                    out.push_str(&shown.to_lowercase());
+                } else {
+                    out.push_str(shown);
+                }
+                prev = Some('a');
+                i += len;
+                continue;
+            }
+        }
         let c = chars[i].to_ascii_lowercase();
         let n = chars[i..]
             .iter()
@@ -156,6 +184,13 @@ pub fn pattern(serial: f64, pat: &str) -> Option<String> {
         match (c, n) {
             ('y', 1..=2) => out.push_str(&format!("{:02}", y.rem_euclid(100))),
             ('y', _) => out.push_str(&format!("{y:04}")),
+            ('m', 1 | 2) if prev == Some('h') => {
+                if n == 1 {
+                    out.push_str(&minute.to_string());
+                } else {
+                    out.push_str(&format!("{minute:02}"));
+                }
+            }
             ('m', 1) => out.push_str(&m.to_string()),
             ('m', 2) => out.push_str(&format!("{m:02}")),
             ('m', 3) => out.push_str(month_name(m)),
@@ -164,7 +199,24 @@ pub fn pattern(serial: f64, pat: &str) -> Option<String> {
             ('d', 2) => out.push_str(&format!("{d:02}")),
             ('d', 3) => out.push_str(&DAYS[weekday(serial) as usize][..3]),
             ('d', _) => out.push_str(DAYS[weekday(serial) as usize]),
+            ('h', _) => {
+                let shown = if chars[i].is_ascii_uppercase() {
+                    hour
+                } else {
+                    hour12
+                };
+                if n == 1 {
+                    out.push_str(&shown.to_string());
+                } else {
+                    out.push_str(&format!("{shown:02}"));
+                }
+            }
+            ('s', 1) => out.push_str(&second.to_string()),
+            ('s', _) => out.push_str(&format!("{second:02}")),
             _ => out.extend(&chars[i..i + n]),
+        }
+        if matches!(c, 'y' | 'm' | 'd' | 'h' | 's') {
+            prev = Some(c);
         }
         i += n;
     }

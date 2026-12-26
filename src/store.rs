@@ -26,6 +26,11 @@ pub struct Doc {
     /// The file this table was imported from (its stem), when it is one sheet
     /// of a workbook: sheets of a file list under one sidebar header.
     pub group: Option<String>,
+    /// Imported from a file but not yet saved (⌘S) into Tables: opening a
+    /// workbook or CSV does not persist it — not in prefs, not in the sync
+    /// folder — and quitting discards it. Runtime only; a doc that reached
+    /// storage is by definition saved.
+    pub unsaved_import: bool,
 }
 
 /// The active cell, and the opposite corner of the rectangle selected from it.
@@ -56,6 +61,7 @@ impl Doc {
             redo: Vec::new(),
             sel: Selection::cell(Pos::new(0, 0)),
             group: None,
+            unsaved_import: false,
         }
     }
 
@@ -145,6 +151,11 @@ pub fn load(prefs: &Prefs) -> Option<Vec<Doc>> {
 }
 
 pub fn save(prefs: &mut Prefs, doc: &Doc) -> bool {
+    // An import nobody saved yet reaches neither prefs nor (through them)
+    // the sync folder.
+    if doc.unsaved_import {
+        return true;
+    }
     prefs.set(&key(&doc.id), &Saved::of(doc).json()).is_ok()
 }
 
@@ -185,7 +196,11 @@ pub fn save_link(prefs: &mut Prefs, dir: Option<&Path>, synced: &Synced) {
 }
 
 pub fn save_ids(prefs: &mut Prefs, docs: &[Doc]) -> bool {
-    let ids: Vec<&str> = docs.iter().map(|d| d.id.as_str()).collect();
+    let ids: Vec<&str> = docs
+        .iter()
+        .filter(|d| !d.unsaved_import)
+        .map(|d| d.id.as_str())
+        .collect();
     prefs.set(IDS, &ids.join(" ")).is_ok()
 }
 

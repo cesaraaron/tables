@@ -532,6 +532,40 @@ impl App {
         grid::reveal(self, pos, tx);
     }
 
+    /// Saves now (⌘S): an imported table (and its whole workbook group)
+    /// becomes a Tables table — written to storage and the sync folder —
+    /// and stops carrying the unsaved dot. Until this is pressed, opening
+    /// a file persists nothing, and quitting discards the import unsaved.
+    pub fn explicit_save(&mut self, tx: &mut Tx) {
+        self.settle(tx);
+        let (open_id, group) = (self.doc().id.clone(), self.doc().group.clone());
+        let targets: Vec<String> = self
+            .docs
+            .iter()
+            .filter(|d| {
+                d.unsaved_import && (d.id == open_id || (group.is_some() && d.group == group))
+            })
+            .map(|d| d.id.clone())
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        for doc in &mut self.docs {
+            if targets.contains(&doc.id) {
+                doc.unsaved_import = false;
+            }
+        }
+        for id in &targets {
+            if !self.unsaved.contains(id) {
+                self.unsaved.push(id.clone());
+            }
+        }
+        if self.save_at.is_none() {
+            self.save_at = Some(tx.clock());
+        }
+        self.save();
+    }
+
     /// Folds or unfolds one workbook group in the sidebar.
     pub fn toggle_group(&mut self, group: &str) {
         if let Some(at) = self.collapsed_groups.iter().position(|g| g == group) {
@@ -594,6 +628,7 @@ impl App {
         }
         for doc in &mut self.docs[..count] {
             doc.group = group.clone();
+            doc.unsaved_import = true;
             if !self.unsaved.contains(&doc.id) {
                 self.unsaved.push(doc.id.clone());
             }
@@ -675,6 +710,13 @@ impl App {
         self.swipe.close();
         self.settle(tx);
         self.undeletes.retain(|u| u != id);
+        self.selected_tables.retain(|t| t != id);
+        if self.table_anchor.as_deref() == Some(id) {
+            self.table_anchor = None;
+        }
+        if self.table_cursor.as_deref() == Some(id) {
+            self.table_cursor = None;
+        }
         let doc = self.deleted.remove(k).doc;
         store::save_deleted(&mut self.prefs, &self.deleted);
         if self.deleted.is_empty() {
@@ -697,11 +739,59 @@ impl App {
     pub fn purge(&mut self, id: &str, _: &mut Tx) {
         self.swipe.close();
         self.undeletes.retain(|u| u != id);
+        self.selected_tables.retain(|t| t != id);
+        if self.table_anchor.as_deref() == Some(id) {
+            self.table_anchor = None;
+        }
+        if self.table_cursor.as_deref() == Some(id) {
+            self.table_cursor = None;
+        }
         self.deleted.retain(|d| d.doc.id != id);
         store::remove(&mut self.prefs, id);
         store::save_deleted(&mut self.prefs, &self.deleted);
         if self.deleted.is_empty() {
             self.showing_deleted = false;
+        }
+    }
+
+    /// Purges every selected deleted table for good, after one
+    /// confirmation for the batch (a single table there asks by itself,
+    /// through its menu). Where no dialog can be shown, as in tests and
+    /// browsers, it purges straight away like the single-table path.
+    pub fn purge_selected(&mut self, tx: &mut Tx) {
+        if self.selected_tables.is_empty() {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let n = self.selected_tables.len();
+            let answer = rune::MessageDialog::new(format!(
+                "Are you sure you want to delete {n} tables permanently?"
+            ))
+            .detail("You cannot undo this action.")
+            .button(rune::MessageButton::default_action("Delete"))
+            .button(rune::MessageButton::cancel("Cancel"))
+            .try_show();
+            if answer.is_supported() && answer.clicked() != Some(0) {
+                return;
+            }
+        }
+        let ids = std::mem::take(&mut self.selected_tables);
+        self.table_anchor = None;
+        self.table_cursor = None;
+        for id in &ids {
+            self.purge(id, tx);
+        }
+    }
+
+    /// Brings every selected deleted table back, opening the last one
+    /// each restore lands on, as single restores do.
+    pub fn recover_selected(&mut self, tx: &mut Tx) {
+        let ids = std::mem::take(&mut self.selected_tables);
+        self.table_anchor = None;
+        self.table_cursor = None;
+        for id in &ids {
+            self.restore(id, tx);
         }
     }
 
@@ -808,7 +898,12 @@ impl App {
 
     /// Every table the sidebar shows, in display order, folded groups'
     /// sheets skipped: the list ⌘↑/⌘↓ walks and ranges are taken over.
+    /// In Recently Deleted these are the deleted tables that match the
+    /// search, in list order (selection there purges/recovers, never opens).
     pub fn visible_table_ids(&self) -> Vec<String> {
+        if self.showing_deleted {
+            return self.listed().map(|d| d.id.clone()).collect();
+        }
         let mut ids = Vec::new();
         for slot in self.sidebar_slots() {
             match slot {
@@ -893,7 +988,13 @@ impl App {
 
     /// Deletes every selected table, to Recently Deleted like any other
     /// deletion. The selection is consumed whether or not ids still exist.
+    /// In Recently Deleted the same key purges the selection for good
+    /// (after one confirmation for the batch; see `purge_selected`).
     pub fn delete_selected(&mut self, tx: &mut Tx) {
+        if self.showing_deleted {
+            self.purge_selected(tx);
+            return;
+        }
         let ids = std::mem::take(&mut self.selected_tables);
         self.table_anchor = None;
         self.table_cursor = None;

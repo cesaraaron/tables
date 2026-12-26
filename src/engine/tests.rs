@@ -235,6 +235,30 @@ fn dates_are_serial_numbers() {
 }
 
 #[test]
+fn date_formats_render_short_long_iso_and_times() {
+    // now() is noon on Monday, 21 December 2026.
+    let shown = |f: Format| value::display(&Value::Num(now()), f, None);
+    assert_eq!(shown(Format::Date), "Dec 21, 2026 12:00 PM");
+    assert_eq!(shown(Format::DateShort), "12/21/26");
+    assert_eq!(shown(Format::DateLong), "Monday, December 21, 2026");
+    assert_eq!(shown(Format::DateIso), "2026-12-21");
+    assert_eq!(shown(Format::Time), "12:00 PM");
+    assert_eq!(shown(Format::DateTime), "12/21/2026 12:00 PM");
+    assert_eq!(
+        date::pattern(now(), "h:mm:ss AM/PM").as_deref(),
+        Some("12:00:00 PM")
+    );
+    assert_eq!(
+        date::pattern(now() + 0.25, "H:mm").as_deref(),
+        Some("18:00")
+    );
+    assert_eq!(
+        date::pattern(now() - 0.25, "h:mm am/pm").as_deref(),
+        Some("6:00 am")
+    );
+}
+
+#[test]
 fn loan_functions_match_published_figures() {
     // A 30-year, $400,000 mortgage at 6.5%.
     check(&[
