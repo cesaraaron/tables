@@ -81,6 +81,9 @@ impl App {
                 ('o', false) => "import",
                 (',', _) => "settings",
                 ('\\', _) | ('/', _) => "sidebar",
+                ('f', false) => "find",
+                ('g', false) => "find-next",
+                ('g', true) => "find-prev",
                 _ if tx.text_focused() => return false,
                 ('z', false) => "undo",
                 ('z', true) | ('y', _) => "redo",
@@ -162,6 +165,17 @@ impl App {
         self.popover = None;
         // These leave a cell being edited as it is.
         match id {
+            "find" => {
+                self.toggle_find(tx);
+                return true;
+            }
+            "find-next" | "find-prev" => {
+                if self.popover != Some(Popover::Find) {
+                    self.popover = Some(Popover::Find);
+                }
+                self.find_step(id == "find-next", tx);
+                return true;
+            }
             "settings" => {
                 crate::settings::open(self, tx);
                 return true;

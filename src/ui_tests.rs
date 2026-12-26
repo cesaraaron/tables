@@ -1081,6 +1081,81 @@ fn excel_stamp_and_copy_keys() {
 }
 
 #[test]
+fn find_steps_through_matches_in_the_open_sheet() {
+    let mut w = Window::blank();
+    w.keys("Rent\t120\nUtilities\t85\nrent deposit\t45\n");
+    // ⌘F opens the bar and puts the caret in its field.
+    w.cmd('f');
+    w.frames(2);
+    assert_eq!(w.rt.state.popover, Some(crate::app::Popover::Find));
+    assert!(w.rt.find("find-panel").is_some());
+    w.keys("rent");
+    w.frames(2);
+    assert_eq!(
+        w.rt.state.find_matches,
+        [pos("A1"), pos("A3")],
+        "query={:?} applied={:?} popover={:?} editing={:?} pending={}",
+        w.rt.state.find.text,
+        w.rt.state.find_applied,
+        w.rt.state.popover,
+        w.rt.state.editing.as_ref().map(|e| e.place),
+        w.rt.state.find_focus_pending,
+    );
+    assert!(w.rt.find("find-0").is_some());
+
+    // ⌘G steps forward (wrapping), ⇧⌘G back; Enter in the field steps too.
+    w.cmd('g');
+    assert_eq!(w.selected(), "A1");
+    w.cmd('g');
+    assert_eq!(w.selected(), "A3");
+    w.cmd('g');
+    assert_eq!(w.selected(), "A1", "wraps around");
+    let mut event = KeyEvent::from(Key::Command('g'));
+    event.mods.cmd = true;
+    event.mods.shift = true;
+    w.rt.key(event);
+    w.frames(1);
+    assert_eq!(w.selected(), "A3", "shift steps back");
+    w.press(Key::Enter, Mods::NONE);
+    assert_eq!(w.selected(), "A1", "Enter in the field steps forward");
+
+    // Options: case-sensitive "RENT" finds nothing; whole-cell "Rent" one.
+    w.rt.update(|app, _| {
+        app.find.text = "RENT".into();
+        app.find_case = true;
+        app.refind();
+    });
+    assert!(w.rt.state.find_matches.is_empty());
+    w.rt.update(|app, _| {
+        app.find.text = "Rent".into();
+        app.find_whole = true;
+        app.refind();
+    });
+    assert_eq!(w.rt.state.find_matches, [pos("A1")]);
+
+    // Formulas mode searches input text, not displayed results.
+    w.rt.update(|app, tx| {
+        app.change(tx, |s| s.enter(pos("A1"), "=SUM(B1:B2)"));
+        app.find_whole = false;
+        app.find.text = "SUM".into();
+        app.find_case = false;
+        app.find_formulas = true;
+        app.refind();
+    });
+    assert_eq!(w.rt.state.find_matches, [pos("A1")]);
+    w.rt.update(|app, _| {
+        app.find_formulas = false;
+        app.refind();
+    });
+    assert!(w.rt.state.find_matches.is_empty(), "205 is not SUM");
+
+    // Esc closes the bar; highlights go with it.
+    w.press(Key::Escape, Mods::NONE);
+    assert_eq!(w.rt.state.popover, None);
+    assert!(w.rt.find("find-panel").is_none());
+}
+
+#[test]
 fn excel_format_and_total_keys() {
     use crate::engine::Format;
     let mut w = Window::blank();

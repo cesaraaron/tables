@@ -27,6 +27,8 @@ pub enum Popover {
     /// The apps whose agents can work in the tables.
     #[cfg(unix)]
     Agents,
+    /// The find bar (⌘F): search the open sheet.
+    Find,
 }
 
 /// Cells on the clipboard, kept so a paste inside the app carries formulas and styles.
@@ -66,6 +68,19 @@ pub struct App {
     pub input: TextEdit,
     pub title: TextEdit,
     pub search: TextEdit,
+    /// The find bar's query and options, and the open sheet's current
+    /// matches (reading order) for them; `find_applied` is the query the
+    /// matches were last computed for, so poll can refresh on typing.
+    pub find: TextEdit,
+    pub find_applied: String,
+    pub find_matches: Vec<Pos>,
+    pub find_case: bool,
+    pub find_whole: bool,
+    /// Search formula text instead of displayed values.
+    pub find_formulas: bool,
+    /// The find bar just opened and still owes its field a focus (taken
+    /// on the next poll, once the panel is in the tree).
+    pub find_focus_pending: bool,
     pub sidebar: bool,
     pub popover: Option<Popover>,
     /// A context menu on platforms without native ones.
@@ -188,6 +203,13 @@ impl App {
             input: TextEdit::new(""),
             title: TextEdit::new(""),
             search: TextEdit::new(""),
+            find: TextEdit::new(""),
+            find_applied: String::new(),
+            find_matches: Vec::new(),
+            find_case: false,
+            find_whole: false,
+            find_formulas: false,
+            find_focus_pending: false,
             sidebar: true,
             popover: None,
             menu: None,
@@ -283,6 +305,9 @@ impl App {
         }
         doc.redo.clear();
         self.touched_at(i, tx);
+        if self.popover == Some(Popover::Find) {
+            self.refind();
+        }
     }
 
     fn touched(&mut self, tx: &mut Tx) {
@@ -330,11 +355,29 @@ impl App {
             std::mem::replace(&mut doc.sel, sel),
         ));
         self.touched(tx);
+        if self.popover == Some(Popover::Find) {
+            self.refind();
+        }
         grid::reveal(self, self.sel().active, tx);
     }
 
     /// Writes unsaved edits once they are due. Runs every frame.
     pub fn poll(&mut self, clock: f64, tx: &mut Tx) -> bool {
+        // Typing in the find field cannot call back here, so a changed
+        // query is picked up on the next frame instead; a just-opened bar
+        // takes focus then too, once its field is in the tree.
+        if self.popover == Some(Popover::Find) {
+            if self.find.text != self.find_applied {
+                self.refind();
+            }
+            if self.find_focus_pending {
+                self.find_focus_pending = false;
+                // Not "find": that key is the toolbar button the panel anchors to.
+                tx.focus("find-field", false);
+            }
+        } else {
+            self.find_focus_pending = false;
+        }
         match self.save_at {
             Some(due) if clock >= due => self.save(),
             Some(due) => tx.wake_at(due),
@@ -354,6 +397,97 @@ impl App {
             #[cfg(not(target_arch = "wasm32"))]
             self.tables_saved();
         }
+    }
+
+    /// Opens or closes the find bar (⌘F), focusing its field when opening.
+    pub fn toggle_find(&mut self, _tx: &mut Tx) {
+        if self.popover == Some(Popover::Find) {
+            self.popover = None;
+            self.find_focus_pending = false;
+        } else {
+            self.popover = Some(Popover::Find);
+            self.refind();
+            self.find_focus_pending = true;
+        }
+    }
+
+    /// Recomputes the open sheet's matches for the current query and options.
+    /// In Values mode a cell matches by what it shows; in Formulas mode by
+    /// its input text. Case-insensitive substring unless the options say
+    /// otherwise. Matches come back in reading order (row, then column).
+    pub fn refind(&mut self) {
+        self.find_applied = self.find.text.clone();
+        let query = self.find.text.clone();
+        if query.is_empty() {
+            self.find_matches = Vec::new();
+            return;
+        }
+        let needle = if self.find_case {
+            query
+        } else {
+            query.to_lowercase()
+        };
+        let sheet = self.sheet();
+        let mut matches = Vec::new();
+        for (&p, cell) in sheet.cells() {
+            let haystack = if self.find_formulas {
+                cell.input.to_string()
+            } else {
+                self.calc.display(sheet, p)
+            };
+            let hit = if self.find_whole {
+                if self.find_case {
+                    haystack == needle
+                } else {
+                    haystack.to_lowercase() == needle
+                }
+            } else if self.find_case {
+                haystack.contains(&needle)
+            } else {
+                haystack.to_lowercase().contains(&needle)
+            };
+            if hit {
+                matches.push(p);
+            }
+        }
+        matches.sort_by_key(|p| (p.row, p.col));
+        self.find_matches = matches;
+    }
+
+    /// Moves the active cell to the next (or previous) match, wrapping
+    /// around, and scrolls it into view. Matches are refreshed first, so
+    /// stepping is never stale even if the sheet changed under the bar.
+    pub fn find_step(&mut self, forward: bool, tx: &mut Tx) {
+        self.refind();
+        if self.find_matches.is_empty() {
+            return;
+        }
+        let at = |p: &Pos| (p.row, p.col);
+        let here = at(&self.sel().active);
+        let pos = if forward {
+            self.find_matches
+                .iter()
+                .find(|p| at(p) > here)
+                .copied()
+                .unwrap_or(self.find_matches[0])
+        } else {
+            self.find_matches
+                .iter()
+                .rev()
+                .find(|p| at(p) < here)
+                .copied()
+                .unwrap_or(*self.find_matches.last().expect("non-empty above"))
+        };
+        // Selecting clears popovers and stepping as a command drops the
+        // field's focus; put both back so the bar survives a step and
+        // Enter keeps stepping from the field.
+        let find_open = self.popover == Some(Popover::Find);
+        self.select(pos, pos);
+        if find_open {
+            self.popover = Some(Popover::Find);
+            self.find_focus_pending = true;
+        }
+        grid::reveal(self, pos, tx);
     }
 
     /// Folds or unfolds one workbook group in the sidebar.

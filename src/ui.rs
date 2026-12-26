@@ -76,6 +76,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
             #[cfg(unix)]
             Popover::Agents => agents(app, &t, hair),
             Popover::TextColor | Popover::Fill => palette(app, &t, p),
+            Popover::Find => find_panel(app, &t),
         });
     }
     if let Some(req) = &app.menu {
@@ -1148,6 +1149,16 @@ fn toolbar(app: &App, t: &Theme, lights: f32) -> El {
                     ),
                 )
                 .child(
+                    icon_button(
+                        t,
+                        "find",
+                        "Find",
+                        &icons::SEARCH,
+                        app.popover == Some(Popover::Find),
+                    )
+                    .on_press(|s: &mut App, tx: &mut Tx| s.toggle_find(tx)),
+                )
+                .child(
                     icon_button(t, "more", "More", &icons::MORE, false).on_press(
                         |s: &mut App, tx: &mut Tx| open_menu(tx, actions::more_menu(s), "more"),
                     ),
@@ -1467,6 +1478,135 @@ fn agents(app: &App, t: &Theme, hair: f32) -> El {
         .anchored("agents", Side::Top, Align::Start, 6.0)
         .on_escape(|s: &mut App, _| s.popover = None)
         .child(list)
+}
+
+/// The find bar (⌘F): a query field with the match count, steppers, and the
+/// match options. Matches themselves are highlighted in the grid (see
+/// `grid::marks`) and recomputed by `App::refind` as the query changes.
+fn find_panel(app: &App, t: &Theme) -> El {
+    let matches = &app.find_matches;
+    let count = if app.find.text.is_empty() {
+        String::new()
+    } else if matches.is_empty() {
+        "No matches".to_string()
+    } else {
+        match matches.iter().position(|p| *p == app.sel().active) {
+            Some(i) => format!("{} of {}", i + 1, matches.len()),
+            None => format!("{} matches", matches.len()),
+        }
+    };
+    let step = |key: &'static str, label: &'static str, glyph: &'static str, forward: bool| {
+        button(t, key, label)
+            .on_press(move |s: &mut App, tx: &mut Tx| s.find_step(forward, tx))
+            .child(text(glyph).font(font(16.0, 400.0)).color(t.text))
+    };
+    let chip = |key: &'static str, label: &'static str, on: bool, act: fn(&mut App)| {
+        let chip = button(t, key, label).checked(on);
+        let chip = if on { chip.fill(on_fill(t)) } else { chip };
+        chip.on_press(move |s: &mut App, _: &mut Tx| {
+            act(s);
+            s.refind();
+        })
+        .child(
+            text(label)
+                .font(font(12.0, 500.0))
+                .color(if on { t.text } else { t.muted }),
+        )
+    };
+    panel(t)
+        .key("find-panel")
+        .role("dialog")
+        .label("Find")
+        .anchored("find", Side::Bottom, Align::End, 6.0)
+        .on_escape(|s: &mut App, _| s.popover = None)
+        .child(
+            col()
+                .w(340.0)
+                .padding(12.0)
+                .gap(10.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .items_center()
+                        .child(
+                            row()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .h(30.0)
+                                .px(8.0)
+                                .gap(6.0)
+                                .items_center()
+                                .radius(8.0)
+                                .fill(t.field)
+                                .child(icon(&icons::SEARCH, 14.0).color(t.muted))
+                                .child(
+                                    text_input(&app.find, font(13.0, 400.0))
+                                        .key("find-field")
+                                        .label("Find")
+                                        .placeholder("Find in sheet", t.muted)
+                                        .single_line()
+                                        .color(t.text)
+                                        .caret(t.accent, t.accent.alpha(0.25))
+                                        .align_y(Align::Center)
+                                        .no_focus_ring()
+                                        .select_all_on_focus(true)
+                                        .grow(1.0)
+                                        .h_full()
+                                        .on_edit(|s: &mut App| &mut s.find)
+                                        .on_submit(|s: &mut App, tx: &mut Tx| {
+                                            s.find_step(true, tx);
+                                        }),
+                                ),
+                        )
+                        .child(
+                            text(count.clone())
+                                .font(font(12.0, 400.0))
+                                .color(if count == "No matches" {
+                                    t.danger
+                                } else {
+                                    t.muted
+                                })
+                                .pr(2.0),
+                        )
+                        .child(step("find-prev", "Previous Match", "‹", false))
+                        .child(step("find-next", "Next Match", "›", true))
+                        .child(
+                            icon_button(t, "find-close", "Close Find", &icons::CLOSE, false)
+                                .on_press(|s: &mut App| s.popover = None),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .items_center()
+                        .child(chip(
+                            "find-case",
+                            "Match case",
+                            app.find_case,
+                            |s: &mut App| s.find_case = !s.find_case,
+                        ))
+                        .child(chip(
+                            "find-whole",
+                            "Whole cell",
+                            app.find_whole,
+                            |s: &mut App| s.find_whole = !s.find_whole,
+                        ))
+                        .child(chip(
+                            "find-values",
+                            "Values",
+                            !app.find_formulas,
+                            |s: &mut App| s.find_formulas = false,
+                        ))
+                        .child(chip(
+                            "find-formulas",
+                            "Formulas",
+                            app.find_formulas,
+                            |s: &mut App| s.find_formulas = true,
+                        )),
+                ),
+        )
 }
 
 /// The active cell's colour of the kind a popover changes.
