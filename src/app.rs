@@ -77,6 +77,13 @@ pub struct App {
     pub showing_deleted: bool,
     /// Workbook groups (by source file) collapsed in the sidebar.
     pub collapsed_groups: Vec<String>,
+    /// Tables selected in the sidebar for batch deletion (⌘-click,
+    /// ⇧-click, ⌘↑/⌘↓ navigation), by id. Empty in normal use.
+    pub selected_tables: Vec<String>,
+    /// The table a range selection grows from, and the one the keyboard
+    /// cursor stands on. Both track clicks and ⌘↑/⌘↓ navigation.
+    pub table_anchor: Option<String>,
+    pub table_cursor: Option<String>,
     /// Tables deleted since the last edit, which Undo brings back, last one first.
     undeletes: Vec<String>,
     pub clip: Option<Clip>,
@@ -107,6 +114,13 @@ pub struct App {
     save_at: Option<f64>,
     /// The ids of the tables those edits are in.
     unsaved: Vec<String>,
+}
+
+/// One sidebar row group: a standalone table at `docs[i]`, or a workbook's
+/// sheets under a header. See [`App::sidebar_slots`].
+pub enum SidebarSlot {
+    Table(usize),
+    Group(String, Vec<usize>),
 }
 
 pub fn now_ms() -> i64 {
@@ -149,7 +163,7 @@ impl App {
         docs.sort_by_key(|d| std::cmp::Reverse(d.modified));
         // Sheets imported before groups existed carry their file in the title
         // ("Book – Sheet"): when several tables share that prefix they are
-        // sheets of one workbook. Grouped tables start clean, as imported.
+        // sheets of one workbook.
         let mut prefixes: std::collections::BTreeMap<String, usize> =
             std::collections::BTreeMap::new();
         for doc in docs.iter().filter(|d| d.group.is_none()) {
@@ -163,9 +177,6 @@ impl App {
                 && prefixes.get(book).copied().unwrap_or(0) >= 2
             {
                 doc.group = Some(book.to_string());
-            }
-            if doc.group.is_some() {
-                doc.saved_sheet = Some(doc.sheet.clone());
             }
         }
         let appearance = Appearance::load(&prefs);
@@ -184,6 +195,9 @@ impl App {
             deleted,
             showing_deleted: false,
             collapsed_groups: Vec::new(),
+            selected_tables: Vec::new(),
+            table_anchor: None,
+            table_cursor: None,
             undeletes: Vec::new(),
             clip: None,
             hold: None,
@@ -342,21 +356,6 @@ impl App {
         }
     }
 
-    /// Saves now (⌘S): flushes pending edits to storage at once, and marks the
-    /// open table — with its whole workbook group, when it has one — as the
-    /// saved state the sidebar dot is measured against. Imported workbooks
-    /// are not written back: this saves in Tables, not in the source file.
-    pub fn explicit_save(&mut self, tx: &mut Tx) {
-        self.settle(tx);
-        let (open_id, group) = (self.doc().id.clone(), self.doc().group.clone());
-        for doc in &mut self.docs {
-            let belongs = doc.id == open_id || (group.is_some() && doc.group == group);
-            if belongs && doc.group.is_some() {
-                doc.saved_sheet = Some(doc.sheet.clone());
-            }
-        }
-    }
-
     /// Folds or unfolds one workbook group in the sidebar.
     pub fn toggle_group(&mut self, group: &str) {
         if let Some(at) = self.collapsed_groups.iter().position(|g| g == group) {
@@ -402,9 +401,8 @@ impl App {
 
     /// Puts several new tables at the top of the list, in the order given, and opens
     /// the first: an imported workbook's sheets, each its own table, grouped
-    /// under their source file and clean (the dot appears once one is edited).
-    /// Every one is marked unsaved, so the next save writes them all, not just
-    /// the open one.
+    /// under their source file. Every one is marked unsaved, so the next save
+    /// writes them all, not just the open one.
     #[cfg(all(feature = "workbooks", not(target_arch = "wasm32")))]
     pub fn new_docs(&mut self, docs: Vec<(String, Sheet)>, group: Option<String>, tx: &mut Tx) {
         if docs.is_empty() {
@@ -420,7 +418,6 @@ impl App {
         }
         for doc in &mut self.docs[..count] {
             doc.group = group.clone();
-            doc.saved_sheet = Some(doc.sheet.clone());
             if !self.unsaved.contains(&doc.id) {
                 self.unsaved.push(doc.id.clone());
             }
@@ -455,6 +452,13 @@ impl App {
     pub fn delete_doc(&mut self, id: &str, tx: &mut Tx) {
         self.swipe.close();
         self.settle(tx);
+        self.selected_tables.retain(|t| t != id);
+        if self.table_anchor.as_deref() == Some(id) {
+            self.table_anchor = None;
+        }
+        if self.table_cursor.as_deref() == Some(id) {
+            self.table_cursor = None;
+        }
         if let Some(i) = self.docs.iter().position(|d| d.id == id) {
             self.remove_doc(i, tx);
             self.undeletes.push(id.into());
@@ -592,6 +596,135 @@ impl App {
             self.touched_at(i, tx);
         }
         Ok(())
+    }
+
+    /// The sidebar's rows in display order: standalone tables, and workbook
+    /// groups (header name with its sheet indexes) at their first sheet's
+    /// place. Indices are into `docs`. Search-filtered like [`App::listed`];
+    /// meaningless while showing deleted tables (callers guard).
+    pub fn sidebar_slots(&self) -> Vec<SidebarSlot> {
+        let mut slots: Vec<SidebarSlot> = Vec::new();
+        for doc in self.listed() {
+            let Some(i) = self.docs.iter().position(|d| d.id == doc.id) else {
+                continue;
+            };
+            match &doc.group {
+                Some(group) => {
+                    let mut found = false;
+                    for slot in &mut slots {
+                        if let SidebarSlot::Group(name, kids) = slot
+                            && name == group
+                        {
+                            kids.push(i);
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        slots.push(SidebarSlot::Group(group.clone(), vec![i]));
+                    }
+                }
+                None => slots.push(SidebarSlot::Table(i)),
+            }
+        }
+        slots
+    }
+
+    /// Every table the sidebar shows, in display order, folded groups'
+    /// sheets skipped: the list ⌘↑/⌘↓ walks and ranges are taken over.
+    pub fn visible_table_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        for slot in self.sidebar_slots() {
+            match slot {
+                SidebarSlot::Table(i) => ids.push(self.docs[i].id.clone()),
+                SidebarSlot::Group(name, kids) => {
+                    if !self.collapsed_groups.contains(&name) {
+                        ids.extend(kids.into_iter().map(|i| self.docs[i].id.clone()));
+                    }
+                }
+            }
+        }
+        ids
+    }
+
+    /// Drops the sidebar selection and its anchor/cursor.
+    pub fn clear_table_selection(&mut self) {
+        self.selected_tables.clear();
+        self.table_anchor = None;
+        self.table_cursor = None;
+    }
+
+    /// Toggles one table in the sidebar selection (⌘-click).
+    pub fn toggle_table(&mut self, id: &str) {
+        if let Some(at) = self.selected_tables.iter().position(|t| t == id) {
+            self.selected_tables.remove(at);
+        } else {
+            self.selected_tables.push(id.to_string());
+        }
+        self.table_anchor = Some(id.to_string());
+        self.table_cursor = Some(id.to_string());
+    }
+
+    /// Selects the visible tables from the anchor through `id` (⇧-click,
+    /// ⇧⌘↑/⌘↓). The anchor itself does not move.
+    pub fn select_range_to(&mut self, id: &str) {
+        let ids = self.visible_table_ids();
+        let Some(to) = ids.iter().position(|t| t == id) else {
+            return;
+        };
+        let from = self
+            .table_anchor
+            .as_ref()
+            .and_then(|a| ids.iter().position(|t| t == a))
+            .unwrap_or_else(|| ids.iter().position(|t| *t == self.doc().id).unwrap_or(to));
+        let (lo, hi) = (from.min(to), from.max(to));
+        self.selected_tables = ids[lo..=hi].to_vec();
+        self.table_cursor = Some(id.to_string());
+    }
+
+    /// Selects every table the sidebar currently shows (⌘A in selection mode).
+    pub fn select_all_tables(&mut self) {
+        self.selected_tables = self.visible_table_ids();
+    }
+
+    /// Opens the previous/next visible table (⌘↑/⌘↓), or extends the
+    /// selection to it (⇧⌘↑/⌘↓).
+    pub fn move_table(&mut self, step: i32, extend: bool, tx: &mut Tx) {
+        let ids = self.visible_table_ids();
+        if ids.is_empty() {
+            return;
+        }
+        let at = |id: &str| ids.iter().position(|t| t == id);
+        let current = self
+            .table_cursor
+            .as_ref()
+            .and_then(|c| at(c))
+            .unwrap_or_else(|| at(&self.doc().id).unwrap_or(0));
+        let to = (current as i32 + step).clamp(0, ids.len() as i32 - 1) as usize;
+        let target = ids[to].clone();
+        if extend {
+            if self.table_anchor.is_none() {
+                self.table_anchor = Some(ids[current].clone());
+            }
+            self.select_range_to(&target);
+        } else {
+            self.table_anchor = Some(target.clone());
+            self.table_cursor = Some(target.clone());
+            self.selected_tables = vec![target.clone()];
+            self.select_doc(&target, tx);
+        }
+    }
+
+    /// Deletes every selected table, to Recently Deleted like any other
+    /// deletion. The selection is consumed whether or not ids still exist.
+    pub fn delete_selected(&mut self, tx: &mut Tx) {
+        let ids = std::mem::take(&mut self.selected_tables);
+        self.table_anchor = None;
+        self.table_cursor = None;
+        for id in &ids {
+            self.delete_doc(id, tx);
+        }
+        self.table_cursor = Some(self.doc().id.clone());
     }
 
     /// The tables that match the search, in list order.

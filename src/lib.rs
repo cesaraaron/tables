@@ -94,7 +94,6 @@ fn menus() -> Vec<MenuItem<App>> {
     let items = vec![
         item!("File", "New Table", "new", "cmd+n"),
         item!("File", "Open…", "import", "cmd+o"),
-        item!("File", "Save", "save", "cmd+s"),
         item!("File", "Export CSV…", "export", "cmd+shift+e"),
         MenuItem::separator().menu("File"),
         item!("File", "Keep Tables in Folder…", "folder"),

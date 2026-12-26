@@ -70,10 +70,15 @@ impl App {
         self.swipe.close();
         let (shift, cmd) = (ev.mods.shift, ev.mods.cmd);
         if let Key::Command(c) = &ev.key {
+            // With a sidebar selection, ⌘A selects every visible table
+            // instead of every cell; Esc (below) leaves that mode.
+            if *c == 'a' && !shift && !self.showing_deleted && !self.selected_tables.is_empty() {
+                self.select_all_tables();
+                return true;
+            }
             let id = match (c, shift) {
                 ('n', false) => "new",
                 ('o', false) => "import",
-                ('s', false) => "save",
                 (',', _) => "settings",
                 ('\\', _) | ('/', _) => "sidebar",
                 _ if tx.text_focused() => return false,
@@ -102,6 +107,21 @@ impl App {
         if tx.text_focused() || self.editing.is_some() {
             return false;
         }
+        // ⌘↑/⌘↓ walk the sidebar's tables (⇧⌘ extends the selection) instead
+        // of jumping around the grid, when the sidebar is showing normal tables.
+        if cmd && !self.showing_deleted {
+            match &ev.key {
+                Key::Up => {
+                    self.move_table(-1, shift, tx);
+                    return true;
+                }
+                Key::Down => {
+                    self.move_table(1, shift, tx);
+                    return true;
+                }
+                _ => {}
+            }
+        }
         if let Some(step) = grid::arrow(&ev.key) {
             if cmd {
                 self.jump(step, shift, tx);
@@ -117,11 +137,19 @@ impl App {
             }
             Key::Enter | Key::Function(2) => self.begin_edit(Place::Cell, None, tx),
             Key::Tab => self.next_col(shift, tx),
+            // With a sidebar selection, ⌫ deletes those tables (to Recently
+            // Deleted); with none, it clears the active cells as always.
+            Key::Backspace | Key::Delete
+                if !self.showing_deleted && !self.selected_tables.is_empty() =>
+            {
+                self.delete_selected(tx);
+            }
             Key::Backspace | Key::Delete => return self.command("clear", tx),
             Key::PageDown => self.go((0, page), shift, tx),
             Key::PageUp => self.go((0, -page), shift, tx),
             Key::Home => self.go((-(crate::engine::refs::MAX_COLS as i32), 0), shift, tx),
             Key::Escape if self.popover.is_some() => self.popover = None,
+            Key::Escape if !self.selected_tables.is_empty() => self.clear_table_selection(),
             Key::Escape if self.showing_deleted => self.showing_deleted = false,
             Key::Escape => self.clip = None,
             _ => return false,
@@ -145,6 +173,7 @@ impl App {
             "deleted" => {
                 self.swipe.close();
                 self.sidebar = true;
+                self.clear_table_selection();
                 self.showing_deleted = !self.showing_deleted && !self.deleted.is_empty();
                 return true;
             }
@@ -224,7 +253,6 @@ impl App {
                     Pos::new(r.min.col, active.row),
                 );
             }
-            "save" => self.explicit_save(tx),
             "today" => self.stamp(false, tx),
             "now" => self.stamp(true, tx),
             "copy-above" => self.copy_above(tx),

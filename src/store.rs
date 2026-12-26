@@ -26,10 +26,6 @@ pub struct Doc {
     /// The file this table was imported from (its stem), when it is one sheet
     /// of a workbook: sheets of a file list under one sidebar header.
     pub group: Option<String>,
-    /// The sheet as imported, or as explicitly saved (⌘S), for grouped tables:
-    /// the sidebar dot shows while the sheet differs from it. Runtime only —
-    /// a relaunch starts clean, the saved tables themselves being safe.
-    pub saved_sheet: Option<Sheet>,
 }
 
 /// The active cell, and the opposite corner of the rectangle selected from it.
@@ -60,18 +56,7 @@ impl Doc {
             redo: Vec::new(),
             sel: Selection::cell(Pos::new(0, 0)),
             group: None,
-            saved_sheet: None,
         }
-    }
-
-    /// Whether this imported sheet has changes not yet explicitly saved.
-    /// Only grouped (imported) tables carry a snapshot, so only they dot.
-    pub fn dirty(&self) -> bool {
-        self.group.is_some()
-            && self
-                .saved_sheet
-                .as_ref()
-                .is_some_and(|saved| *saved != self.sheet)
     }
 
     /// Selects as much of `sel` as is on the sheet.

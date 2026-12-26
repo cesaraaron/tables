@@ -907,41 +907,62 @@ fn opening_a_workbook_gives_each_sheet_its_own_table() {
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "workbooks"))]
 #[test]
-fn workbook_sheets_group_and_dot_until_saved() {
+fn workbook_sheets_group_select_and_delete_together() {
     let mut w = Window::open();
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.xlsx");
     w.rt.update(|app, tx| app.open_path(&path, tx));
     w.frames(2);
-    // Under one header naming their file, clean at first.
+    // Under one header naming their file.
     assert!(w.rt.find("group-sample").is_some());
-    let id = w.rt.state.doc().id.clone();
+    let (first, second) = (w.rt.state.docs[0].id.clone(), w.rt.state.docs[1].id.clone());
     assert_eq!(w.rt.state.doc().group.as_deref(), Some("sample"));
-    assert!(!w.rt.state.doc().dirty());
-    assert!(w.rt.find(&format!("dirty-{id}")).is_none());
-
-    // An edit dots the sheet and its group; undoing the edit undots them.
-    w.rt.update(|app, tx| app.change(tx, |s| s.enter(pos("A2"), "43")));
-    w.frames(2);
-    assert!(w.rt.state.doc().dirty());
-    assert!(w.rt.find(&format!("dirty-{id}")).is_some());
-    assert!(w.rt.find("group-dirty-sample").is_some());
-    w.cmd('z');
-    assert!(!w.rt.state.doc().dirty());
-
-    // ⌘S saves in Tables and clears the dot; the edit itself stays.
-    w.rt.update(|app, tx| app.change(tx, |s| s.enter(pos("A2"), "44")));
-    assert!(w.rt.state.doc().dirty());
-    w.cmd('s');
-    assert!(!w.rt.state.doc().dirty());
-    assert_eq!(w.input("A2"), "44");
+    let before = w.rt.state.docs.len();
 
     // The header folds and unfolds its sheets.
     w.click("group-sample");
     assert!(w.rt.state.collapsed_groups.contains(&"sample".to_string()));
-    assert!(w.rt.find(&format!("table-{id}")).is_none());
+    assert!(w.rt.find(&format!("table-{first}")).is_none());
     w.click("group-sample");
     assert!(w.rt.state.collapsed_groups.is_empty());
-    assert!(w.rt.find(&format!("table-{id}")).is_some());
+    assert!(w.rt.find(&format!("table-{first}")).is_some());
+
+    // Selecting the second sheet checks it, counts it on the header, and
+    // raises the batch pill; ⌫ deletes it to Recently Deleted, ⌘Z restores.
+    w.rt.update(|app, _| app.toggle_table(&second.clone()));
+    w.frames(2);
+    assert_eq!(w.rt.state.selected_tables.as_slice(), [second.as_str()]);
+    assert!(w.rt.find(&format!("selected-{second}")).is_some());
+    assert!(w.rt.find("group-selected-sample").is_some());
+    assert!(w.rt.find("selection-pill").is_some());
+    w.press(Key::Delete, Mods::NONE);
+    assert_eq!(w.rt.state.docs.len(), before - 1);
+    assert!(w.rt.state.selected_tables.is_empty());
+    assert!(w.rt.state.deleted.iter().any(|g| g.doc.id == second));
+    assert!(w.rt.find("selection-pill").is_none());
+    w.cmd('z');
+    assert_eq!(w.rt.state.docs.len(), before);
+    assert!(w.rt.state.docs.iter().any(|d| d.id == second));
+
+    // ⌘↓ opens the next table; ⇧⌘↓ extends the selection; Esc clears it.
+    w.press(Key::Down, Mods::CMD);
+    assert_eq!(w.rt.state.doc().id, second);
+    assert_eq!(w.rt.state.selected_tables.as_slice(), [second.as_str()]);
+    let mut event = KeyEvent::from(Key::Down);
+    event.mods.cmd = true;
+    event.mods.shift = true;
+    w.rt.key(event);
+    w.frames(1);
+    assert_eq!(w.rt.state.selected_tables.len(), 2);
+    assert!(w.rt.state.selected_tables.contains(&second));
+    w.press(Key::Escape, Mods::NONE);
+    assert!(w.rt.state.selected_tables.is_empty());
+
+    // ⌘A with a selection selects every visible table instead of every cell.
+    w.rt.update(|app, _| app.toggle_table(&first.clone()));
+    w.cmd('a');
+    assert_eq!(w.rt.state.selected_tables, w.rt.state.visible_table_ids());
+    w.press(Key::Escape, Mods::NONE);
+    assert!(w.rt.state.selected_tables.is_empty());
 }
 
 #[test]
@@ -977,7 +998,6 @@ fn sheets_imported_before_groups_adopt_their_title_prefix() {
     assert_eq!(group("Book – Two"), Some("Book"));
     // A lone "A – B" title is somebody's table name, not a workbook.
     assert_eq!(group("Solo – Only"), None);
-    assert!(app.docs.iter().all(|d| !d.dirty()));
     std::fs::remove_dir_all(&dir).ok();
 }
 

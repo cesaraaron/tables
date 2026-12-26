@@ -271,10 +271,11 @@ fn sidebar(app: &App, t: &Theme, kit: &Kit, hair: f32, lights: f32) -> El {
     let footer = [
         update_button(app, t).map(|b| b.mx(LIST_PAD)),
         agents_button(app, t).map(|b| b.mx(LIST_PAD)),
+        selection_pill(app, t),
         Some(bottom),
     ];
     #[cfg(not(unix))]
-    let footer = [Some(bottom)];
+    let footer = [selection_pill(app, t), Some(bottom)];
     // Spaced so one button's hover never touches the next, and clear of the window's round corner.
     let footer = col()
         .w_full()
@@ -299,6 +300,74 @@ fn sidebar(app: &App, t: &Theme, kit: &Kit, hair: f32, lights: f32) -> El {
                 .child(footer),
         )
         .child(el().w(hair).h_full().fill(t.edge))
+}
+
+/// The batch bar that appears while tables are selected in the sidebar:
+/// how many, Delete (to Recently Deleted), and Done (Esc).
+fn selection_pill(app: &App, t: &Theme) -> Option<El> {
+    let n = app.selected_tables.len();
+    if n == 0 || app.showing_deleted {
+        return None;
+    }
+    let button = |key: &str, label: &str, face: Color, ink: Color, act: fn(&mut App, &mut Tx)| {
+        el().key(key.to_string())
+            .role("button")
+            .label(label.to_string())
+            .focusable(true)
+            .h(24.0)
+            .px(11.0)
+            .center()
+            .radius(12.0)
+            .fill(face)
+            .press_scale(0.96)
+            .on_press(act)
+            .child(text(label).font(font(12.0, 600.0)).color(ink))
+    };
+    Some(
+        row()
+            .key("selection-pill")
+            .role("toolbar")
+            .label("Selected tables")
+            .mx(LIST_PAD)
+            .mb(2.0)
+            .h(34.0)
+            .pl(12.0)
+            .pr(6.0)
+            .gap(6.0)
+            .items_center()
+            .radius(17.0)
+            .fill(t.panel)
+            .border(
+                if t.dark { 1.0 } else { 0.5 },
+                if t.dark {
+                    t.edge
+                } else {
+                    Color::srgba(0x0000_001F)
+                },
+            )
+            .shadow(4.0, 14.0, t.shadow)
+            .child(
+                text(format!("{n} selected"))
+                    .font(font(12.0, 600.0))
+                    .color(t.text)
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(button(
+                "delete-selected",
+                "Delete",
+                t.danger,
+                Color::srgb(0xFF_FFFF),
+                |s: &mut App, tx: &mut Tx| s.delete_selected(tx),
+            ))
+            .child(button(
+                "clear-selection",
+                "Done",
+                t.field,
+                t.text,
+                |s: &mut App, _: &mut Tx| s.clear_table_selection(),
+            )),
+    )
 }
 
 fn footer_button(
@@ -399,44 +468,20 @@ fn storage(app: &App, t: &Theme) -> El {
 /// takes the place of its most recently edited sheet, so a workbook rises and
 /// falls as one piece however its sheets are edited.
 fn grouped_rows(app: &App, t: &Theme, today: f64, open: &str) -> Vec<El> {
-    enum Slot {
-        Table(usize),
-        Group(String, Vec<usize>),
-    }
-    let mut slots: Vec<Slot> = Vec::new();
-    for doc in app.listed() {
-        let Some(i) = app.docs.iter().position(|d| d.id == doc.id) else {
-            continue;
-        };
-        match &doc.group {
-            Some(group) => {
-                let mut found = false;
-                for slot in &mut slots {
-                    if let Slot::Group(name, kids) = slot
-                        && name == group
-                    {
-                        kids.push(i);
-                        found = true;
-                        break;
-                    }
-                }
-                if !found {
-                    slots.push(Slot::Group(group.clone(), vec![i]));
-                }
-            }
-            None => slots.push(Slot::Table(i)),
-        }
-    }
+    use crate::app::SidebarSlot;
     let mut rows = Vec::new();
-    for slot in slots {
+    for slot in app.sidebar_slots() {
         match slot {
-            Slot::Table(i) => {
+            SidebarSlot::Table(i) => {
                 let d = &app.docs[i];
                 rows.push(entry(app, t, d, d.id == open, today));
             }
-            Slot::Group(name, kids) => {
-                let dirty = kids.iter().any(|&i| app.docs[i].dirty());
-                rows.push(group_header(app, t, &name, dirty));
+            SidebarSlot::Group(name, kids) => {
+                let selected = kids
+                    .iter()
+                    .filter(|&&i| app.selected_tables.contains(&app.docs[i].id))
+                    .count();
+                rows.push(group_header(app, t, &name, selected, kids.len()));
                 if !app.collapsed_groups.contains(&name) {
                     for i in kids {
                         let d = &app.docs[i];
@@ -449,9 +494,9 @@ fn grouped_rows(app: &App, t: &Theme, today: f64, open: &str) -> Vec<El> {
     rows
 }
 
-/// One workbook in the list: its file name, a fold chevron, and a dot while
-/// any of its sheets is modified. Pressing it folds or unfolds its sheets.
-fn group_header(app: &App, t: &Theme, name: &str, dirty: bool) -> El {
+/// One workbook in the list: its file name, a fold chevron, and how many of
+/// its sheets are selected, while any are. Pressing it folds or unfolds them.
+fn group_header(app: &App, t: &Theme, name: &str, selected: usize, total: usize) -> El {
     let folded = app.collapsed_groups.iter().any(|g| g == name);
     let title = name.to_string();
     let mut header = row()
@@ -482,13 +527,13 @@ fn group_header(app: &App, t: &Theme, name: &str, dirty: bool) -> El {
                 .grow(1.0)
                 .min_w(0.0),
         );
-    if dirty {
+    if selected > 0 {
         header = header.child(
-            el().key(format!("group-dirty-{name}"))
-                .size(8.0, 8.0)
-                .radius(4.0)
-                .fill(t.accent)
-                .mx(4.0),
+            text(format!("{selected} of {total}"))
+                .key(format!("group-selected-{name}"))
+                .font(font(11.0, 600.0))
+                .color(t.accent)
+                .pr(4.0),
         );
     }
     header
@@ -522,7 +567,28 @@ fn entry(app: &App, t: &Theme, d: &Doc, open: bool, today: f64) -> El {
     };
     let title = if title.is_empty() { "Untitled" } else { title };
     let (id, menu_id) = (d.id.clone(), d.id.clone());
+    let selected = app.selected_tables.contains(&d.id);
     let preview = preview(app, d, open);
+    // The title line, with a check while this table is in the sidebar selection.
+    let mut title_row = row().w_full().gap(6.0).items_center();
+    if selected {
+        title_row = title_row.child(
+            el().key(format!("selected-{}", d.id))
+                .size(16.0, 16.0)
+                .radius(8.0)
+                .fill(t.accent)
+                .center()
+                .child(icon(&icons::CHECK, 10.0).color(t.on_accent)),
+        );
+    }
+    title_row = title_row.child(
+        text(title)
+            .font(font(13.0, 600.0))
+            .color(t.text)
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0),
+    );
     let e = col()
         .key(format!("table-{}", d.id))
         .role("button")
@@ -536,23 +602,51 @@ fn entry(app: &App, t: &Theme, d: &Doc, open: bool, today: f64) -> El {
         .on_press(move |s: &mut App, tx: &mut Tx| {
             if s.swipe.is_open(&id) {
                 s.swipe.close();
+                return;
+            }
+            // ⌘-click toggles this table in the selection, ⇧-click selects
+            // the range from the anchor; a plain click opens it and clears.
+            let mods = tx.mods();
+            if mods.cmd {
+                s.toggle_table(&id);
+            } else if mods.shift {
+                s.select_range_to(&id);
             } else {
+                s.clear_table_selection();
+                s.table_anchor = Some(id.clone());
+                s.table_cursor = Some(id.clone());
                 s.select_doc(&id, tx);
             }
         })
-        .on_secondary_press(move |_: &mut App, at: PointerPress, tx: &mut Tx| {
+        .on_secondary_press(move |s: &mut App, at: PointerPress, tx: &mut Tx| {
             let id = menu_id.clone();
-            let menu = PopupMenu::new()
-                .item(PopupItem::new("duplicate", "Duplicate"))
-                .separator()
-                .item(PopupItem::new("delete", "Delete").destructive(true));
+            // Right-clicking an unselected table selects just it, Finder-style,
+            // so the menu acts on the selection it shows.
+            if !s.selected_tables.contains(&id) {
+                s.selected_tables = vec![id.clone()];
+                s.table_anchor = Some(id.clone());
+                s.table_cursor = Some(id.clone());
+            }
+            let many = s.selected_tables.len();
+            let menu = if many > 1 {
+                PopupMenu::new().item(
+                    PopupItem::new("delete-selected", format!("Delete {many} Tables"))
+                        .destructive(true),
+                )
+            } else {
+                PopupMenu::new()
+                    .item(PopupItem::new("duplicate", "Duplicate"))
+                    .separator()
+                    .item(PopupItem::new("delete", "Delete").destructive(true))
+            };
             tx.popup_menu(menu, at, move |s: &mut App, picked, tx| match picked {
                 Some("duplicate") => s.duplicate_doc(&id, tx),
                 Some("delete") => s.delete_doc(&id, tx),
+                Some("delete-selected") => s.delete_selected(tx),
                 _ => {}
             });
         })
-        .child(text(title).font(font(13.0, 600.0)).color(t.text).truncate())
+        .child(title_row)
         .child(
             row()
                 .w_full()
@@ -572,24 +666,10 @@ fn entry(app: &App, t: &Theme, d: &Doc, open: bool, today: f64) -> El {
         );
     let e = if open {
         e.fill(selected_fill(t))
+    } else if selected {
+        e.fill(t.accent.alpha(0.16))
     } else {
         e.hover(t.hover)
-    };
-    // The dot of an imported sheet edited since it was last saved (⌘S).
-    let e = if d.dirty() {
-        row()
-            .w_full()
-            .items_center()
-            .child(e.grow(1.0).min_w(0.0))
-            .child(
-                el().key(format!("dirty-{}", d.id))
-                    .size(8.0, 8.0)
-                    .radius(4.0)
-                    .fill(t.accent)
-                    .mx(6.0),
-            )
-    } else {
-        e
     };
     swipeable(app, d, e)
 }
