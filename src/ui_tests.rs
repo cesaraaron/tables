@@ -904,3 +904,38 @@ fn opening_a_workbook_gives_each_sheet_its_own_table() {
     assert_eq!(w.input("B3"), "=SUM(A2:B2)");
     assert!(w.rt.state.docs.iter().any(|d| d.title == "sample – Second"));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn opening_an_excel_csv_puts_commas_between_columns() {
+    use crate::engine::{Format, Value};
+    let mut w = Window::open();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.csv");
+    w.rt.update(|app, tx| app.open_path(&path, tx));
+    w.frames(2);
+    assert_eq!(w.rt.state.doc().title, "sample");
+    assert!(w.rt.state.sheet().header);
+    // Commas split columns; quoted commas and quotes stay inside their cell.
+    assert_eq!(w.input("A2"), "Doe, Jane");
+    assert_eq!(w.input("D2"), "said \"hi\"");
+    assert_eq!(w.input("A3"), "Smith, John");
+    // The grouped number and the date are values, not text.
+    assert_eq!(w.rt.state.calc.value(pos("B2")), Value::Num(1200.0));
+    assert_eq!(w.rt.state.sheet().style(pos("C2")).format, Format::Date);
+    assert_eq!(
+        w.rt.state.calc.value(pos("C2")),
+        Value::Num(crate::engine::date::serial(2024, 1, 2))
+    );
+    assert_eq!(w.rt.state.calc.value(pos("B3")), Value::Num(3.5));
+
+    // The older Excel flavour: semicolons, Windows-1252 accents intact.
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample-ansi.csv");
+    w.rt.update(|app, tx| app.open_path(&path, tx));
+    w.frames(2);
+    assert_eq!(w.rt.state.doc().title, "sample-ansi");
+    assert_eq!(w.input("A2"), "José");
+    assert_eq!(w.input("A3"), "María");
+    assert_eq!(w.rt.state.calc.value(pos("B2")), Value::Num(250.0));
+    assert_eq!(w.rt.state.calc.value(pos("B3")), Value::Num(1000.0));
+}

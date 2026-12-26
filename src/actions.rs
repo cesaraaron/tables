@@ -528,11 +528,20 @@ impl App {
             );
             return;
         };
-        let text = String::from_utf8_lossy(&bytes);
-        let sep = if path.extension().is_some_and(|e| e == "csv") {
-            ','
-        } else {
-            '\t'
+        let text = delimited::decode(&bytes);
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase());
+        let sep = match ext.as_deref() {
+            // A .tsv is tab-separated by name; .csv defaults to commas but
+            // follows Excel to semicolons where the comma is decimal.
+            Some("tsv") => '\t',
+            _ => delimited::sniff(
+                &text,
+                if ext.as_deref() == Some("csv") {
+                    ','
+                } else {
+                    '\t'
+                },
+            ),
         };
         let mut sheet = crate::engine::Sheet::default();
         for (r, row) in delimited::read(&text, sep).iter().enumerate() {
