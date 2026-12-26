@@ -72,6 +72,8 @@ impl App {
         if let Key::Command(c) = &ev.key {
             let id = match (c, shift) {
                 ('n', false) => "new",
+                ('o', false) => "import",
+                (',', _) => "settings",
                 ('\\', _) => "sidebar",
                 _ if tx.text_focused() => return false,
                 ('z', false) => "undo",
@@ -122,6 +124,10 @@ impl App {
         self.popover = None;
         // These leave a cell being edited as it is.
         match id {
+            "settings" => {
+                crate::settings::open(self, tx);
+                return true;
+            }
             "sidebar" => {
                 self.sidebar = !self.sidebar;
                 return true;
@@ -479,36 +485,116 @@ impl App {
     #[cfg(not(target_arch = "wasm32"))]
     fn import(&mut self, tx: &mut Tx) {
         let options = rune::FileDialogOptions {
-            title: "Import CSV".into(),
+            title: "Open".into(),
             filters: vec![(
                 "Tables".into(),
-                vec!["csv".into(), "tsv".into(), "txt".into()],
+                vec![
+                    "csv".into(),
+                    "tsv".into(),
+                    "txt".into(),
+                    "xlsx".into(),
+                    "xlsm".into(),
+                    "xlsb".into(),
+                    "xls".into(),
+                    "ods".into(),
+                ],
             )],
             ..Default::default()
         };
         tx.open_file(options, |s: &mut Self, picked, tx| {
             let Ok(Some(path)) = picked else { return };
-            let Ok(text) = std::fs::read(&path) else {
-                return;
-            };
-            let text = String::from_utf8_lossy(&text);
-            let sep = if path.extension().is_some_and(|e| e == "csv") {
-                ','
-            } else {
-                '\t'
-            };
-            let mut sheet = crate::engine::Sheet::default();
-            for (r, row) in delimited::read(&text, sep).iter().enumerate() {
-                for (c, input) in row.iter().enumerate().filter(|(_, i)| !i.is_empty()) {
-                    sheet.enter(Pos::new(c as u32, r as u32), input);
-                }
-            }
-            sheet.header = true;
-            let title = path
-                .file_stem()
-                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-            s.new_doc(&title, sheet, tx);
+            s.open_path(&path, tx);
         });
+    }
+
+    /// Opens one file — from the Open dialog, from Finder (Open With, double-click,
+    /// Dock icon, cold launch) — as new table(s): a delimited file is one table,
+    /// a workbook is one table per worksheet.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_path(&mut self, path: &std::path::Path, tx: &mut Tx) {
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase());
+        match ext.as_deref() {
+            Some("csv" | "tsv" | "txt") => self.open_delimited(path, tx),
+            _ => self.open_workbook(path, tx),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_delimited(&mut self, path: &std::path::Path, tx: &mut Tx) {
+        let Ok(bytes) = std::fs::read(path) else {
+            tx.announce(
+                format!("Couldn’t open {}.", file_name(path)),
+                rune::LiveRegion::Assertive,
+            );
+            return;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let sep = if path.extension().is_some_and(|e| e == "csv") {
+            ','
+        } else {
+            '\t'
+        };
+        let mut sheet = crate::engine::Sheet::default();
+        for (r, row) in delimited::read(&text, sep).iter().enumerate() {
+            for (c, input) in row.iter().enumerate().filter(|(_, i)| !i.is_empty()) {
+                sheet.enter(Pos::new(c as u32, r as u32), input);
+            }
+        }
+        sheet.header = true;
+        self.new_doc(&file_stem(path), sheet, tx);
+    }
+
+    /// Opens a workbook off the main thread, then adds its sheets as tables.
+    /// Without a running window to report back to (cold launch, tests) it reads
+    /// here instead.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "workbooks"))]
+    fn open_workbook(&mut self, path: &std::path::Path, tx: &mut Tx) {
+        let Some(handle) = self.handle.clone() else {
+            return self.open_workbook_now(path, tx);
+        };
+        let stem = file_stem(path);
+        tx.announce(format!("Opening {stem}…"), rune::LiveRegion::Assertive);
+        let path = path.to_path_buf();
+        let work_path = path.clone();
+        let opened = rune::task::spawn("open workbook", move || {
+            let result = crate::engine::workbook::read_imported(&work_path);
+            handle.update(move |s, tx| match result {
+                Ok((sheets, clipped)) => add_workbook(s, &stem, sheets, clipped, tx),
+                Err(why) => tx.announce(why, rune::LiveRegion::Assertive),
+            });
+        });
+        if opened.is_err() {
+            // The pool would not take it; reading here keeps the file opening.
+            let stem = file_stem(path.as_path());
+            match crate::engine::workbook::read_imported(&path) {
+                Ok((sheets, clipped)) => add_workbook(self, &stem, sheets, clipped, tx),
+                Err(why) => tx.announce(why, rune::LiveRegion::Assertive),
+            }
+        }
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "workbooks"))]
+    fn open_workbook_now(&mut self, path: &std::path::Path, tx: &mut Tx) {
+        let stem = file_stem(path);
+        match crate::engine::workbook::read(path) {
+            Ok(book) => {
+                let docs: Vec<(String, crate::engine::Sheet)> = book
+                    .sheets
+                    .into_iter()
+                    .map(|(name, sheet)| (format!("{stem} – {name}"), sheet))
+                    .collect();
+                add_docs(self, docs, book.clipped, tx);
+            }
+            Err(why) => tx.announce(why, rune::LiveRegion::Assertive),
+        }
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), not(feature = "workbooks")))]
+    fn open_workbook(&mut self, _path: &std::path::Path, tx: &mut Tx) {
+        tx.announce(
+            "Opening Excel files is not included in this build.",
+            rune::LiveRegion::Assertive,
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -531,6 +617,54 @@ impl App {
                 tx.announce(format!("Couldn’t export: {e}"), rune::LiveRegion::Assertive);
             }
         });
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn file_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn file_stem(path: &std::path::Path) -> String {
+    path.file_stem()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+}
+
+/// Adds a workbook's worksheets as tables named `Book – Sheet`, and opens the first.
+#[cfg(all(not(target_arch = "wasm32"), feature = "workbooks"))]
+fn add_workbook(
+    app: &mut App,
+    stem: &str,
+    sheets: crate::engine::workbook::ImportedSheets,
+    clipped: bool,
+    tx: &mut Tx,
+) {
+    let docs: Vec<(String, crate::engine::Sheet)> = sheets
+        .into_iter()
+        .map(|(name, cells)| {
+            (
+                format!("{stem} – {name}"),
+                crate::engine::workbook::sheet_from(&cells),
+            )
+        })
+        .collect();
+    add_docs(app, docs, clipped, tx);
+}
+
+/// Adds imported tables, opens the first, and says when anything was clipped.
+#[cfg(all(not(target_arch = "wasm32"), feature = "workbooks"))]
+fn add_docs(app: &mut App, docs: Vec<(String, crate::engine::Sheet)>, clipped: bool, tx: &mut Tx) {
+    use crate::engine::refs::{MAX_COLS, MAX_ROWS};
+    app.new_docs(docs, tx);
+    if clipped {
+        tx.announce(
+            format!(
+                "Only the first {MAX_ROWS} rows and {MAX_COLS} columns of each sheet were imported."
+            ),
+            rune::LiveRegion::Assertive,
+        );
     }
 }
 
@@ -642,7 +776,7 @@ pub fn more_menu(app: &App) -> PopupMenu {
     let m = add_sorts(m, app).separator();
     #[cfg(not(target_arch = "wasm32"))]
     let m = m
-        .item(PopupItem::new("import", "Import CSV…"))
+        .item(PopupItem::new("import", "Open…"))
         .item(PopupItem::new("export", "Export CSV…"));
     m.item(PopupItem::new("copy-csv", "Copy Table as CSV"))
         .separator()

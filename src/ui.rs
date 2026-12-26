@@ -25,7 +25,7 @@ pub const ENTRY_W: f32 = SIDEBAR_W - 2.0 * LIST_PAD;
 pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     // Presses in the toolbar leave the keyboard with the grid.
     cx.keyboard_focus_only();
-    let dark = cx.system_dark();
+    let dark = app.appearance.dark(cx.system_dark());
     let t = theme(dark);
     let mut kit = Kit::neutral(dark);
     kit.c.bg_accent = t.accent;

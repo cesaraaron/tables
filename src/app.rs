@@ -5,12 +5,13 @@ use std::rc::Rc;
 
 use rune::prefs::Prefs;
 use rune::time::{SystemTime, UNIX_EPOCH};
-use rune::{LocalTime, PopupMenuRequest, TextEdit, Tx};
+use rune::{AppHandle, LocalTime, PopupMenuRequest, TextEdit, Tx, WindowHandle};
 
 use crate::edit::Editing;
 use crate::engine::{Calc, Cell, Pos, Rect, Sheet, date};
 use crate::grid::{self, Band};
 use crate::samples;
+use crate::settings::Appearance;
 use crate::store::{self, Deleted, Doc, Selection};
 use crate::swipe::Swipe;
 
@@ -87,6 +88,13 @@ pub struct App {
     /// The rows and columns currently drawn.
     pub band: Band,
     pub prefs: Prefs,
+    /// Light, dark, or with the system, as chosen in Settings.
+    pub appearance: Appearance,
+    /// The running app's handle, set once the window is ready; background work
+    /// (workbook imports) reports back through it.
+    pub handle: Option<AppHandle<App>>,
+    /// The Settings window while it is open.
+    pub settings_window: Option<WindowHandle>,
     #[cfg(not(target_arch = "wasm32"))]
     pub link: crate::sync::Link,
     #[cfg(unix)]
@@ -131,6 +139,7 @@ impl App {
             ));
         }
         docs.sort_by_key(|d| std::cmp::Reverse(d.modified));
+        let appearance = Appearance::load(&prefs);
         let mut app = Self {
             docs,
             open: 0,
@@ -153,6 +162,9 @@ impl App {
             viewport: [0.0, 0.0, 900.0, 700.0],
             band: Band::default(),
             prefs,
+            appearance,
+            handle: None,
+            settings_window: None,
             #[cfg(not(target_arch = "wasm32"))]
             link: Default::default(),
             #[cfg(unix)]
@@ -327,6 +339,34 @@ impl App {
         self.search.clear();
         self.showing_deleted = false;
         self.add_doc(title, sheet);
+        self.show(0);
+        self.touched(tx);
+        tx.scroll_to_instant(grid::SCROLLER, 0.0, 0.0);
+        tx.blur();
+        tx.instant();
+    }
+
+    /// Puts several new tables at the top of the list, in the order given, and opens
+    /// the first: an imported workbook's sheets, each its own table. Every one of
+    /// them is marked unsaved, so the next save writes them all, not just the open one.
+    #[cfg(all(feature = "workbooks", not(target_arch = "wasm32")))]
+    pub fn new_docs(&mut self, docs: Vec<(String, Sheet)>, tx: &mut Tx) {
+        if docs.is_empty() {
+            return;
+        }
+        self.swipe.close();
+        self.settle(tx);
+        self.search.clear();
+        self.showing_deleted = false;
+        let count = docs.len();
+        for (title, sheet) in docs.into_iter().rev() {
+            self.add_doc(&title, sheet);
+        }
+        for doc in &self.docs[..count] {
+            if !self.unsaved.contains(&doc.id) {
+                self.unsaved.push(doc.id.clone());
+            }
+        }
         self.show(0);
         self.touched(tx);
         tx.scroll_to_instant(grid::SCROLLER, 0.0, 0.0);

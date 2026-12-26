@@ -41,6 +41,64 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$version</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key><string>Excel Workbook</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>CFBundleTypeExtensions</key><array><string>xlsx</string><string>xlsm</string></array>
+      <key>LSItemContentTypes</key><array><string>org.openxmlformats.spreadsheetml.sheet</string><string>org.openxmlformats.spreadsheetml.sheet.macroenabled</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>Excel Binary Workbook</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>CFBundleTypeExtensions</key><array><string>xlsb</string></array>
+      <key>LSItemContentTypes</key><array><string>com.microsoft.excel.sheet.binary.macroenabled</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>Excel 97 Workbook</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>CFBundleTypeExtensions</key><array><string>xls</string></array>
+      <key>LSItemContentTypes</key><array><string>com.microsoft.excel.xls</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>OpenDocument Spreadsheet</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>CFBundleTypeExtensions</key><array><string>ods</string></array>
+      <key>LSItemContentTypes</key><array><string>org.oasis-open.opendocument.spreadsheet</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>CSV Document</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>CFBundleTypeExtensions</key><array><string>csv</string></array>
+      <key>LSItemContentTypes</key><array><string>public.comma-separated-values-text</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>TSV Document</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>CFBundleTypeExtensions</key><array><string>tsv</string></array>
+      <key>LSItemContentTypes</key><array><string>public.tab-separated-values-text</string></array>
+    </dict>
+  </array>
+  <key>UTImportedTypeDeclarations</key>
+  <array>
+    <dict>
+      <key>UTTypeIdentifier</key><string>com.microsoft.excel.sheet.binary.macroenabled</string>
+      <key>UTTypeDescription</key><string>Excel Binary Workbook</string>
+      <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key><array><string>xlsb</string></array>
+        <key>public.mime-type</key><string>application/vnd.ms-excel.sheet.binary.macroEnabled</string>
+      </dict>
+    </dict>
+  </array>
   <key>NSFileProviderDomainUsageDescription</key><string>Tables keeps your tables in the folder you choose there.</string>
 </dict>
 </plist>

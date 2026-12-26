@@ -14,6 +14,7 @@ mod grid;
 #[cfg(unix)]
 mod mcp;
 mod samples;
+mod settings;
 mod store;
 mod swipe;
 #[cfg(not(target_arch = "wasm32"))]
@@ -47,9 +48,17 @@ fn spec(init: fn() -> App) -> AppSpec<App> {
 fn build(init: fn() -> App) -> rune::App<App> {
     let app = rune::App::new(spec(init))
         .titlebar(Titlebar::new(ui::BAR_H))
+        // The stored appearance from the start, so the first frame has the right scheme.
+        .color_scheme(settings::initial().into())
         .on_popup_menu(|s: &mut App, request, _| s.menu = Some(request))
         .on_close(leave)
         .on_quit(leave);
+    #[cfg(not(target_arch = "wasm32"))]
+    let app = app.on_open_files(|s: &mut App, paths, tx| {
+        for path in paths {
+            s.open_path(path, tx);
+        }
+    });
     #[cfg(not(target_arch = "wasm32"))]
     let app = menus().into_iter().fold(app, rune::App::menu_item);
     app
@@ -84,7 +93,7 @@ fn menus() -> Vec<MenuItem<App>> {
     }
     let items = vec![
         item!("File", "New Table", "new", "cmd+n"),
-        item!("File", "Import CSV…", "import", "cmd+o"),
+        item!("File", "Open…", "import", "cmd+o"),
         item!("File", "Export CSV…", "export", "cmd+shift+e"),
         MenuItem::separator().menu("File"),
         item!("File", "Keep Tables in Folder…", "folder"),
@@ -114,9 +123,21 @@ fn menus() -> Vec<MenuItem<App>> {
     ];
     #[cfg(unix)]
     if cfg!(target_os = "macos") {
-        // Without a menu named, it goes under About in the app's own.
+        // Without a menu named, they go under About in the app's own menu, in order:
+        // Settings right after About, then Check for Updates…
+        let settings_item = MenuItem::new("Settings…", |s: &mut App, tx: &mut Tx| {
+            s.command("settings", tx);
+        })
+        .id("settings");
+        let settings_item = match "cmd+,".parse::<Shortcut>() {
+            Ok(keys) => settings_item.key_equivalent(keys),
+            Err(_) => settings_item,
+        };
         let updates = MenuItem::new("Check for Updates…", |s: &mut App, _| s.updates.check());
-        return std::iter::once(updates).chain(items).collect();
+        return std::iter::once(settings_item)
+            .chain(std::iter::once(updates))
+            .chain(items)
+            .collect();
     }
     items
 }
@@ -127,7 +148,11 @@ pub fn start() {
     #[cfg(not(target_arch = "wasm32"))]
     let app = {
         let handle = app.handle();
+        let stored = handle.clone();
+        let for_state = handle.clone();
         app.on_ready(move |_| {
+            let value = for_state.clone();
+            stored.update(move |s, _| s.handle = Some(value));
             sync::start(handle.clone());
             #[cfg(unix)]
             {

@@ -863,3 +863,44 @@ fn a_press_connects_an_installed_app_and_another_disconnects_it() {
     assert!(!std::fs::read_to_string(&kept).unwrap().contains("Tables"));
     std::fs::remove_dir_all(&home).ok();
 }
+
+#[test]
+fn appearance_is_system_until_picked_and_then_it_sticks() {
+    use crate::settings::Appearance;
+    // The test window's system appearance is light.
+    let mut w = Window::open();
+    assert_eq!(w.rt.state.appearance, Appearance::System);
+    assert_eq!(Appearance::load(&w.rt.state.prefs), Appearance::System);
+
+    // The Settings command opens its window (headless keeps the handle).
+    w.rt.update(|app, tx| {
+        app.command("settings", tx);
+    });
+    w.frames(2);
+    assert!(w.rt.state.settings_window.is_some());
+
+    w.rt.update(|app, tx| crate::settings::apply(app, Appearance::Dark, tx));
+    w.frames(2);
+    assert_eq!(w.rt.state.appearance, Appearance::Dark);
+    // Dark even though the system is light, and kept in prefs for the next launch.
+    assert!(crate::theme::theme(w.rt.state.appearance.dark(false)).dark);
+    assert_eq!(Appearance::load(&w.rt.state.prefs), Appearance::Dark);
+
+    w.rt.update(|app, tx| crate::settings::apply(app, Appearance::Light, tx));
+    assert_eq!(Appearance::load(&w.rt.state.prefs), Appearance::Light);
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "workbooks"))]
+#[test]
+fn opening_a_workbook_gives_each_sheet_its_own_table() {
+    let mut w = Window::open();
+    let before = w.rt.state.docs.len();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.xlsx");
+    w.rt.update(|app, tx| app.open_path(&path, tx));
+    w.frames(2);
+    assert_eq!(w.rt.state.docs.len(), before + 2);
+    assert_eq!(w.rt.state.doc().title, "sample – Data Sheet");
+    assert_eq!(w.input("A2"), "42");
+    assert_eq!(w.input("B3"), "=SUM(A2:B2)");
+    assert!(w.rt.state.docs.iter().any(|d| d.title == "sample – Second"));
+}
