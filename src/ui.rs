@@ -25,7 +25,8 @@ pub const ENTRY_W: f32 = SIDEBAR_W - 2.0 * LIST_PAD;
 pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     // Presses in the toolbar leave the keyboard with the grid.
     cx.keyboard_focus_only();
-    let dark = cx.system_dark();
+    cx.zoom(app.zoom);
+    let dark = app.appearance.dark(cx.system_dark());
     let t = theme(dark);
     let mut kit = Kit::neutral(dark);
     kit.c.bg_accent = t.accent;
@@ -76,6 +77,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
             #[cfg(unix)]
             Popover::Agents => agents(app, &t, hair),
             Popover::TextColor | Popover::Fill => palette(app, &t, p),
+            Popover::Find => find_panel(app, &t),
         });
     }
     if let Some(req) = &app.menu {
@@ -212,9 +214,7 @@ fn sidebar(app: &App, t: &Theme, kit: &Kit, hair: f32, lights: f32) -> El {
             .map(|g| deleted_entry(app, t, &g.doc, store::KEEP_MS - (now - g.at)))
             .collect()
     } else {
-        (app.listed())
-            .map(|d| entry(app, t, d, d.id == *open, today))
-            .collect()
+        grouped_rows(app, t, today, open)
     };
     let mut list = col()
         .key("list")
@@ -273,10 +273,11 @@ fn sidebar(app: &App, t: &Theme, kit: &Kit, hair: f32, lights: f32) -> El {
     let footer = [
         update_button(app, t).map(|b| b.mx(LIST_PAD)),
         agents_button(app, t).map(|b| b.mx(LIST_PAD)),
+        selection_pill(app, t),
         Some(bottom),
     ];
     #[cfg(not(unix))]
-    let footer = [Some(bottom)];
+    let footer = [selection_pill(app, t), Some(bottom)];
     // Spaced so one button's hover never touches the next, and clear of the window's round corner.
     let footer = col()
         .w_full()
@@ -301,6 +302,84 @@ fn sidebar(app: &App, t: &Theme, kit: &Kit, hair: f32, lights: f32) -> El {
                 .child(footer),
         )
         .child(el().w(hair).h_full().fill(t.edge))
+}
+
+/// The batch bar that appears while tables are selected in the sidebar:
+/// how many, Delete (to Recently Deleted — or, in that list, Recover the
+/// selection and purge it), and Done (Esc).
+fn selection_pill(app: &App, t: &Theme) -> Option<El> {
+    let n = app.selected_tables.len();
+    if n == 0 {
+        return None;
+    }
+    let button = |key: &str, label: &str, face: Color, ink: Color, act: fn(&mut App, &mut Tx)| {
+        el().key(key.to_string())
+            .role("button")
+            .label(label.to_string())
+            .focusable(true)
+            .h(24.0)
+            .px(11.0)
+            .center()
+            .radius(12.0)
+            .fill(face)
+            .press_scale(0.96)
+            .on_press(act)
+            .child(text(label).font(font(12.0, 600.0)).color(ink))
+    };
+    let mut pill = row()
+        .key("selection-pill")
+        .role("toolbar")
+        .label("Selected tables")
+        .mx(LIST_PAD)
+        .mb(2.0)
+        .h(34.0)
+        .pl(12.0)
+        .pr(6.0)
+        .gap(6.0)
+        .items_center()
+        .radius(17.0)
+        .fill(t.panel)
+        .border(
+            if t.dark { 1.0 } else { 0.5 },
+            if t.dark {
+                t.edge
+            } else {
+                Color::srgba(0x0000_001F)
+            },
+        )
+        .shadow(4.0, 14.0, t.shadow)
+        .child(
+            text(format!("{n} selected"))
+                .font(font(12.0, 600.0))
+                .color(t.text)
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    if app.showing_deleted {
+        pill = pill.child(button(
+            "recover-selected",
+            "Recover",
+            t.field,
+            t.text,
+            |s: &mut App, tx: &mut Tx| s.recover_selected(tx),
+        ));
+    }
+    pill = pill
+        .child(button(
+            "delete-selected",
+            "Delete",
+            t.danger,
+            Color::srgb(0xFF_FFFF),
+            |s: &mut App, tx: &mut Tx| s.delete_selected(tx),
+        ))
+        .child(button(
+            "clear-selection",
+            "Done",
+            t.field,
+            t.text,
+            |s: &mut App, _: &mut Tx| s.clear_table_selection(),
+        ));
+    Some(pill)
 }
 
 fn footer_button(
@@ -396,20 +475,150 @@ fn storage(app: &App, t: &Theme) -> El {
     })
 }
 
+/// The list of tables: sheets imported from one workbook under a header naming
+/// their file, indented with a guide line; standalone tables as before. A group
+/// takes the place of its most recently edited sheet, so a workbook rises and
+/// falls as one piece however its sheets are edited.
+fn grouped_rows(app: &App, t: &Theme, today: f64, open: &str) -> Vec<El> {
+    use crate::app::SidebarSlot;
+    let mut rows = Vec::new();
+    for slot in app.sidebar_slots() {
+        match slot {
+            SidebarSlot::Table(i) => {
+                let d = &app.docs[i];
+                rows.push(entry(app, t, d, d.id == open, today));
+            }
+            SidebarSlot::Group(name, kids) => {
+                let selected = kids
+                    .iter()
+                    .filter(|&&i| app.selected_tables.contains(&app.docs[i].id))
+                    .count();
+                let unsaved = kids.iter().any(|&i| app.docs[i].unsaved_import);
+                rows.push(group_header(app, t, &name, selected, kids.len(), unsaved));
+                if !app.collapsed_groups.contains(&name) {
+                    for i in kids {
+                        let d = &app.docs[i];
+                        rows.push(kid_row(app, t, d, d.id == open, today));
+                    }
+                }
+            }
+        }
+    }
+    rows
+}
+
+/// One workbook in the list: its file name, a fold chevron, how many of its
+/// sheets are selected while any are, and a dot while any sheet is an unsaved
+/// import. Pressing it folds or unfolds its sheets.
+fn group_header(
+    app: &App,
+    t: &Theme,
+    name: &str,
+    selected: usize,
+    total: usize,
+    unsaved: bool,
+) -> El {
+    let folded = app.collapsed_groups.iter().any(|g| g == name);
+    let title = name.to_string();
+    let mut header = row()
+        .key(format!("group-{name}"))
+        .role("button")
+        .label(name.to_string())
+        .focusable(true)
+        .w_full()
+        .h(26.0)
+        .px(10.0)
+        .gap(6.0)
+        .items_center()
+        .radius(8.0)
+        .hover(t.hover)
+        .on_press(move |s: &mut App| s.toggle_group(&title))
+        .child(
+            text(if folded { "▸" } else { "▾" })
+                .font(font(10.0, 400.0))
+                .color(t.muted)
+                .w(12.0)
+                .align(Align::Center),
+        )
+        .child(
+            text(name)
+                .font(font(12.0, 600.0))
+                .color(t.muted)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    if selected > 0 {
+        header = header.child(
+            text(format!("{selected} of {total}"))
+                .key(format!("group-selected-{name}"))
+                .font(font(11.0, 600.0))
+                .color(t.accent)
+                .pr(4.0),
+        );
+    }
+    if unsaved {
+        header = header.child(
+            el().key(format!("group-unsaved-{name}"))
+                .size(8.0, 8.0)
+                .radius(4.0)
+                .fill(t.accent)
+                .mx(4.0),
+        );
+    }
+    header
+}
+
+/// A sheet inside its workbook group: the entry, indented behind a guide line.
+fn kid_row(app: &App, t: &Theme, d: &Doc, open: bool, today: f64) -> El {
+    row()
+        .key(format!("kid-{}", d.id))
+        .w_full()
+        .ml(12.0)
+        .child(el().w(1.0).h_full().fill(t.edge).ml(5.0))
+        .child(entry(app, t, d, open, today).grow(1.0).min_w(0.0))
+}
+
 /// The fill of the open table's row in the list.
 fn selected_fill(t: &Theme) -> Color {
     t.accent.alpha(if t.dark { 0.28 } else { 0.18 })
 }
 
 fn entry(app: &App, t: &Theme, d: &Doc, open: bool, today: f64) -> El {
-    let title = if open {
+    let shown = if open {
         app.title.text.trim()
     } else {
         d.title.as_str()
     };
+    // A grouped sheet lists by its sheet name; the group header carries the file.
+    let title = match &d.group {
+        Some(group) => shown.strip_prefix(&format!("{group} – ")).unwrap_or(shown),
+        None => shown,
+    };
     let title = if title.is_empty() { "Untitled" } else { title };
     let (id, menu_id) = (d.id.clone(), d.id.clone());
+    let selected = app.selected_tables.contains(&d.id);
     let preview = preview(app, d, open);
+    // The title line, with a check while this table is in the sidebar selection.
+    let mut title_row = row().w_full().gap(6.0).items_center();
+    if selected {
+        title_row = title_row.child(
+            el().key(format!("selected-{}", d.id))
+                .size(16.0, 16.0)
+                .radius(8.0)
+                .fill(t.accent)
+                .center()
+                .child(icon(&icons::CHECK, 10.0).color(t.on_accent)),
+        );
+    }
+    title_row = title_row.child(
+        text(title)
+            .font(font(13.0, 600.0))
+            .color(t.text)
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0),
+    );
     let e = col()
         .key(format!("table-{}", d.id))
         .role("button")
@@ -423,23 +632,51 @@ fn entry(app: &App, t: &Theme, d: &Doc, open: bool, today: f64) -> El {
         .on_press(move |s: &mut App, tx: &mut Tx| {
             if s.swipe.is_open(&id) {
                 s.swipe.close();
+                return;
+            }
+            // ⌘-click toggles this table in the selection, ⇧-click selects
+            // the range from the anchor; a plain click opens it and clears.
+            let mods = tx.mods();
+            if mods.cmd {
+                s.toggle_table(&id);
+            } else if mods.shift {
+                s.select_range_to(&id);
             } else {
+                s.clear_table_selection();
+                s.table_anchor = Some(id.clone());
+                s.table_cursor = Some(id.clone());
                 s.select_doc(&id, tx);
             }
         })
-        .on_secondary_press(move |_: &mut App, at: PointerPress, tx: &mut Tx| {
+        .on_secondary_press(move |s: &mut App, at: PointerPress, tx: &mut Tx| {
             let id = menu_id.clone();
-            let menu = PopupMenu::new()
-                .item(PopupItem::new("duplicate", "Duplicate"))
-                .separator()
-                .item(PopupItem::new("delete", "Delete").destructive(true));
+            // Right-clicking an unselected table selects just it, Finder-style,
+            // so the menu acts on the selection it shows.
+            if !s.selected_tables.contains(&id) {
+                s.selected_tables = vec![id.clone()];
+                s.table_anchor = Some(id.clone());
+                s.table_cursor = Some(id.clone());
+            }
+            let many = s.selected_tables.len();
+            let menu = if many > 1 {
+                PopupMenu::new().item(
+                    PopupItem::new("delete-selected", format!("Delete {many} Tables"))
+                        .destructive(true),
+                )
+            } else {
+                PopupMenu::new()
+                    .item(PopupItem::new("duplicate", "Duplicate"))
+                    .separator()
+                    .item(PopupItem::new("delete", "Delete").destructive(true))
+            };
             tx.popup_menu(menu, at, move |s: &mut App, picked, tx| match picked {
                 Some("duplicate") => s.duplicate_doc(&id, tx),
                 Some("delete") => s.delete_doc(&id, tx),
+                Some("delete-selected") => s.delete_selected(tx),
                 _ => {}
             });
         })
-        .child(text(title).font(font(13.0, 600.0)).color(t.text).truncate())
+        .child(title_row)
         .child(
             row()
                 .w_full()
@@ -459,8 +696,27 @@ fn entry(app: &App, t: &Theme, d: &Doc, open: bool, today: f64) -> El {
         );
     let e = if open {
         e.fill(selected_fill(t))
+    } else if selected {
+        e.fill(t.accent.alpha(0.16))
     } else {
         e.hover(t.hover)
+    };
+    // The dot of an import nobody saved yet (⌘S): opening a file
+    // persists nothing until then, and quitting discards it.
+    let e = if d.unsaved_import {
+        row()
+            .w_full()
+            .items_center()
+            .child(e.grow(1.0).min_w(0.0))
+            .child(
+                el().key(format!("unsaved-{}", d.id))
+                    .size(8.0, 8.0)
+                    .radius(4.0)
+                    .fill(t.accent)
+                    .mx(6.0),
+            )
+    } else {
+        e
     };
     swipeable(app, d, e)
 }
@@ -535,6 +791,27 @@ fn deleted_entry(app: &App, t: &Theme, d: &Doc, left_ms: i64) -> El {
     };
     let preview = preview(app, d, false);
     let (id, menu_id, key) = (d.id.clone(), d.id.clone(), format!("table-{}", d.id));
+    let selected = app.selected_tables.contains(&d.id);
+    // The title line, with a check while this table is in the selection.
+    let mut title_row = row().w_full().gap(6.0).items_center();
+    if selected {
+        title_row = title_row.child(
+            el().key(format!("selected-{}", d.id))
+                .size(16.0, 16.0)
+                .radius(8.0)
+                .fill(t.accent)
+                .center()
+                .child(icon(&icons::CHECK, 10.0).color(t.on_accent)),
+        );
+    }
+    title_row = title_row.child(
+        text(title)
+            .font(font(13.0, 600.0))
+            .color(t.text)
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0),
+    );
     let e = col()
         .key(key.clone())
         .role("button")
@@ -551,6 +828,15 @@ fn deleted_entry(app: &App, t: &Theme, d: &Doc, left_ms: i64) -> El {
                 s.swipe.close();
                 return;
             }
+            let mods = tx.mods();
+            if mods.cmd {
+                s.toggle_table(&id);
+                return;
+            }
+            if mods.shift {
+                s.select_range_to(&id);
+                return;
+            }
             let id = id.clone();
             tx.popup_menu(
                 deleted_menu(),
@@ -560,13 +846,38 @@ fn deleted_entry(app: &App, t: &Theme, d: &Doc, left_ms: i64) -> El {
                 },
             );
         })
-        .on_secondary_press(move |_: &mut App, at: PointerPress, tx: &mut Tx| {
+        .on_secondary_press(move |s: &mut App, at: PointerPress, tx: &mut Tx| {
             let id = menu_id.clone();
-            tx.popup_menu(deleted_menu(), at, move |s: &mut App, picked, tx| {
-                deleted_pick(s, &id, picked, tx);
+            if !s.selected_tables.contains(&id) {
+                s.selected_tables = vec![id.clone()];
+                s.table_anchor = Some(id.clone());
+                s.table_cursor = Some(id.clone());
+            }
+            let many = s.selected_tables.len();
+            let menu = if many > 1 {
+                PopupMenu::new()
+                    .item(PopupItem::new(
+                        "recover-selected",
+                        format!("Recover {many} Tables"),
+                    ))
+                    .separator()
+                    .item(
+                        PopupItem::new(
+                            "purge-selected",
+                            format!("Delete {many} Tables Permanently"),
+                        )
+                        .destructive(true),
+                    )
+            } else {
+                deleted_menu()
+            };
+            tx.popup_menu(menu, at, move |s: &mut App, picked, tx| match picked {
+                Some("recover-selected") => s.recover_selected(tx),
+                Some("purge-selected") => s.purge_selected(tx),
+                other => deleted_pick(s, &id, other, tx),
             });
         })
-        .child(text(title).font(font(13.0, 600.0)).color(t.text).truncate())
+        .child(title_row)
         .child(
             row()
                 .w_full()
@@ -580,6 +891,11 @@ fn deleted_entry(app: &App, t: &Theme, d: &Doc, left_ms: i64) -> El {
                         .grow(1.0),
                 ),
         );
+    let e = if selected {
+        e.fill(t.accent.alpha(0.16))
+    } else {
+        e
+    };
     swipeable(app, d, e)
 }
 
@@ -842,6 +1158,11 @@ fn toolbar(app: &App, t: &Theme, lights: f32) -> El {
         Format::Currency => "Currency",
         Format::Percent => "Percent",
         Format::Date => "Date",
+        Format::DateShort => "Short Date",
+        Format::DateLong => "Long Date",
+        Format::DateIso => "ISO Date",
+        Format::Time => "Time",
+        Format::DateTime => "Date & Time",
         Format::Text => "Plain Text",
     };
     let format = button(t, "format", "Number Format")
@@ -939,6 +1260,16 @@ fn toolbar(app: &App, t: &Theme, lights: f32) -> El {
                     ),
                 )
                 .child(
+                    icon_button(
+                        t,
+                        "find",
+                        "Find",
+                        &icons::SEARCH,
+                        app.popover == Some(Popover::Find),
+                    )
+                    .on_press(|s: &mut App, tx: &mut Tx| s.toggle_find(tx)),
+                )
+                .child(
                     icon_button(t, "more", "More", &icons::MORE, false).on_press(
                         |s: &mut App, tx: &mut Tx| open_menu(tx, actions::more_menu(s), "more"),
                     ),
@@ -1031,6 +1362,17 @@ fn formula_bar(app: &App, t: &Theme, hair: f32) -> El {
                 .pr(14.0),
         );
     }
+    bar = bar.child(
+        button(t, "zoom", "Actual Size")
+            .mr(6.0)
+            .on_press(|s: &mut App, _: &mut Tx| s.set_zoom(1.0))
+            .child(
+                text(format!("{}%", (app.zoom * 100.0).round() as i32))
+                    .font(font(12.0, 500.0))
+                    .color(t.muted)
+                    .px(4.0),
+            ),
+    );
     col()
         .w_full()
         .child(el().w_full().h(hair).fill(t.edge))
@@ -1067,7 +1409,7 @@ fn summary(app: &App, t: &Theme) -> Option<El> {
     }
     let shown = |n: f64| value::display(&Value::Num(n), s.format, None);
     let mut parts = Vec::new();
-    if s.numbers > 1 && s.format != Format::Date {
+    if s.numbers > 1 && !s.format.is_date() {
         parts.push(("Sum", shown(s.sum)));
         let mean = s.sum / s.numbers as f64;
         let mean = if s.format == Format::Auto {
@@ -1258,6 +1600,135 @@ fn agents(app: &App, t: &Theme, hair: f32) -> El {
         .anchored("agents", Side::Top, Align::Start, 6.0)
         .on_escape(|s: &mut App, _| s.popover = None)
         .child(list)
+}
+
+/// The find bar (⌘F): a query field with the match count, steppers, and the
+/// match options. Matches themselves are highlighted in the grid (see
+/// `grid::marks`) and recomputed by `App::refind` as the query changes.
+fn find_panel(app: &App, t: &Theme) -> El {
+    let matches = &app.find_matches;
+    let count = if app.find.text.is_empty() {
+        String::new()
+    } else if matches.is_empty() {
+        "No matches".to_string()
+    } else {
+        match matches.iter().position(|p| *p == app.sel().active) {
+            Some(i) => format!("{} of {}", i + 1, matches.len()),
+            None => format!("{} matches", matches.len()),
+        }
+    };
+    let step = |key: &'static str, label: &'static str, glyph: &'static str, forward: bool| {
+        button(t, key, label)
+            .on_press(move |s: &mut App, tx: &mut Tx| s.find_step(forward, tx))
+            .child(text(glyph).font(font(16.0, 400.0)).color(t.text))
+    };
+    let chip = |key: &'static str, label: &'static str, on: bool, act: fn(&mut App)| {
+        let chip = button(t, key, label).checked(on);
+        let chip = if on { chip.fill(on_fill(t)) } else { chip };
+        chip.on_press(move |s: &mut App, _: &mut Tx| {
+            act(s);
+            s.refind();
+        })
+        .child(
+            text(label)
+                .font(font(12.0, 500.0))
+                .color(if on { t.text } else { t.muted }),
+        )
+    };
+    panel(t)
+        .key("find-panel")
+        .role("dialog")
+        .label("Find")
+        .anchored("find", Side::Bottom, Align::End, 6.0)
+        .on_escape(|s: &mut App, _| s.popover = None)
+        .child(
+            col()
+                .w(340.0)
+                .padding(12.0)
+                .gap(10.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .items_center()
+                        .child(
+                            row()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .h(30.0)
+                                .px(8.0)
+                                .gap(6.0)
+                                .items_center()
+                                .radius(8.0)
+                                .fill(t.field)
+                                .child(icon(&icons::SEARCH, 14.0).color(t.muted))
+                                .child(
+                                    text_input(&app.find, font(13.0, 400.0))
+                                        .key("find-field")
+                                        .label("Find")
+                                        .placeholder("Find in sheet", t.muted)
+                                        .single_line()
+                                        .color(t.text)
+                                        .caret(t.accent, t.accent.alpha(0.25))
+                                        .align_y(Align::Center)
+                                        .no_focus_ring()
+                                        .select_all_on_focus(true)
+                                        .grow(1.0)
+                                        .h_full()
+                                        .on_edit(|s: &mut App| &mut s.find)
+                                        .on_submit(|s: &mut App, tx: &mut Tx| {
+                                            s.find_step(true, tx);
+                                        }),
+                                ),
+                        )
+                        .child(
+                            text(count.clone())
+                                .font(font(12.0, 400.0))
+                                .color(if count == "No matches" {
+                                    t.danger
+                                } else {
+                                    t.muted
+                                })
+                                .pr(2.0),
+                        )
+                        .child(step("find-prev", "Previous Match", "‹", false))
+                        .child(step("find-next", "Next Match", "›", true))
+                        .child(
+                            icon_button(t, "find-close", "Close Find", &icons::CLOSE, false)
+                                .on_press(|s: &mut App| s.popover = None),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .items_center()
+                        .child(chip(
+                            "find-case",
+                            "Match case",
+                            app.find_case,
+                            |s: &mut App| s.find_case = !s.find_case,
+                        ))
+                        .child(chip(
+                            "find-whole",
+                            "Whole cell",
+                            app.find_whole,
+                            |s: &mut App| s.find_whole = !s.find_whole,
+                        ))
+                        .child(chip(
+                            "find-values",
+                            "Values",
+                            !app.find_formulas,
+                            |s: &mut App| s.find_formulas = false,
+                        ))
+                        .child(chip(
+                            "find-formulas",
+                            "Formulas",
+                            app.find_formulas,
+                            |s: &mut App| s.find_formulas = true,
+                        )),
+                ),
+        )
 }
 
 /// The active cell's colour of the kind a popover changes.

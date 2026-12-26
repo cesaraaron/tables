@@ -151,7 +151,9 @@ impl Value {
     }
 }
 
-/// How a number is shown.
+/// How a number is shown. The date family all read the same serial:
+/// `Date` is the long written form ("Jan 2, 2024"), the rest are the
+/// shorter spellings Excel's format menu offers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Format {
     #[default]
@@ -160,7 +162,27 @@ pub enum Format {
     Currency,
     Percent,
     Date,
+    DateShort,
+    DateLong,
+    DateIso,
+    Time,
+    DateTime,
     Text,
+}
+
+impl Format {
+    /// Whether this format shows a date (or time) rather than a plain number.
+    pub fn is_date(self) -> bool {
+        matches!(
+            self,
+            Format::Date
+                | Format::DateShort
+                | Format::DateLong
+                | Format::DateIso
+                | Format::Time
+                | Format::DateTime
+        )
+    }
 }
 
 /// What typed text means: `$1,200` is a number shown as currency, `12%` is 0.12 as a percentage.
@@ -374,5 +396,14 @@ pub fn display(v: &Value, format: Format, decimals: Option<u8>) -> String {
             }
         }
         Format::Date => date::display(n).unwrap_or_else(|| general(n, 10)),
+        Format::DateShort => date::pattern(n, "m/d/yy").unwrap_or_else(|| general(n, 10)),
+        Format::DateLong => {
+            date::pattern(n, "dddd, mmmm d, yyyy").unwrap_or_else(|| general(n, 10))
+        }
+        Format::DateIso => date::pattern(n, "yyyy-mm-dd").unwrap_or_else(|| general(n, 10)),
+        Format::Time => date::pattern(n, "h:mm AM/PM").unwrap_or_else(|| general(n, 10)),
+        Format::DateTime => {
+            date::pattern(n, "m/d/yyyy h:mm AM/PM").unwrap_or_else(|| general(n, 10))
+        }
     }
 }

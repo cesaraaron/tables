@@ -5,18 +5,23 @@ use std::rc::Rc;
 
 use rune::prefs::Prefs;
 use rune::time::{SystemTime, UNIX_EPOCH};
-use rune::{LocalTime, PopupMenuRequest, TextEdit, Tx};
+use rune::{AppHandle, LocalTime, PopupMenuRequest, TextEdit, Tx, WindowHandle};
 
 use crate::edit::Editing;
 use crate::engine::{Calc, Cell, Pos, Rect, Sheet, date};
 use crate::grid::{self, Band};
 use crate::samples;
+use crate::settings::Appearance;
 use crate::store::{self, Deleted, Doc, Selection};
 use crate::swipe::Swipe;
 
 pub const APP_ID: &str = "app.tables";
 /// Seconds of quiet after an edit before it's written.
 const SAVE_AFTER: f64 = 0.4;
+/// The zoom levels ⌘+ and ⌘− step through.
+pub const ZOOM_STOPS: [f32; 16] = [
+    0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0,
+];
 const UNDO_LIMIT: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +31,8 @@ pub enum Popover {
     /// The apps whose agents can work in the tables.
     #[cfg(unix)]
     Agents,
+    /// The find bar (⌘F): search the open sheet.
+    Find,
 }
 
 /// Cells on the clipboard, kept so a paste inside the app carries formulas and styles.
@@ -65,7 +72,22 @@ pub struct App {
     pub input: TextEdit,
     pub title: TextEdit,
     pub search: TextEdit,
+    /// The find bar's query and options, and the open sheet's current
+    /// matches (reading order) for them; `find_applied` is the query the
+    /// matches were last computed for, so poll can refresh on typing.
+    pub find: TextEdit,
+    pub find_applied: String,
+    pub find_matches: Vec<Pos>,
+    pub find_case: bool,
+    pub find_whole: bool,
+    /// Search formula text instead of displayed values.
+    pub find_formulas: bool,
+    /// The find bar just opened and still owes its field a focus (taken
+    /// on the next poll, once the panel is in the tree).
+    pub find_focus_pending: bool,
     pub sidebar: bool,
+    /// The grid's zoom (1.0 = actual size), from the ⌘+/⌘− stops in `ZOOM_STOPS`.
+    pub zoom: f32,
     pub popover: Option<Popover>,
     /// A context menu on platforms without native ones.
     pub menu: Option<PopupMenuRequest>,
@@ -74,6 +96,15 @@ pub struct App {
     pub deleted: Vec<Deleted>,
     /// The list shows the deleted tables instead.
     pub showing_deleted: bool,
+    /// Workbook groups (by source file) collapsed in the sidebar.
+    pub collapsed_groups: Vec<String>,
+    /// Tables selected in the sidebar for batch deletion (⌘-click,
+    /// ⇧-click, ⌘↑/⌘↓ navigation), by id. Empty in normal use.
+    pub selected_tables: Vec<String>,
+    /// The table a range selection grows from, and the one the keyboard
+    /// cursor stands on. Both track clicks and ⌘↑/⌘↓ navigation.
+    pub table_anchor: Option<String>,
+    pub table_cursor: Option<String>,
     /// Tables deleted since the last edit, which Undo brings back, last one first.
     undeletes: Vec<String>,
     pub clip: Option<Clip>,
@@ -87,16 +118,32 @@ pub struct App {
     /// The rows and columns currently drawn.
     pub band: Band,
     pub prefs: Prefs,
+    /// Light, dark, or with the system, as chosen in Settings.
+    pub appearance: Appearance,
+    /// The running app's handle, set once the window is ready; background work
+    /// (workbook imports) reports back through it.
+    pub handle: Option<AppHandle<App>>,
+    /// The Settings window while it is open.
+    pub settings_window: Option<WindowHandle>,
     #[cfg(not(target_arch = "wasm32"))]
     pub link: crate::sync::Link,
     #[cfg(unix)]
     pub connect: crate::connect::Connect,
     #[cfg(unix)]
     pub updates: crate::update::Updates,
+    /// The sidebar visibility last written to prefs; poll re-writes on change.
+    sidebar_persisted: bool,
     /// When unsaved edits are due to be written, on the window's clock.
     save_at: Option<f64>,
     /// The ids of the tables those edits are in.
     unsaved: Vec<String>,
+}
+
+/// One sidebar row group: a standalone table at `docs[i]`, or a workbook's
+/// sheets under a header. See [`App::sidebar_slots`].
+pub enum SidebarSlot {
+    Table(usize),
+    Group(String, Vec<usize>),
 }
 
 pub fn now_ms() -> i64 {
@@ -110,6 +157,12 @@ pub fn now_serial() -> f64 {
     let ms = now_ms();
     let offset = i64::from(LocalTime::at(ms).offset) * 1000;
     (ms + offset) as f64 / 86_400_000.0 + date::UNIX_EPOCH
+}
+
+/// Today's date as a serial, without the time of day.
+pub fn today_serial() -> f64 {
+    let l = LocalTime::at(now_ms());
+    date::serial(i64::from(l.year), i64::from(l.month), i64::from(l.day))
 }
 
 impl App {
@@ -131,6 +184,31 @@ impl App {
             ));
         }
         docs.sort_by_key(|d| std::cmp::Reverse(d.modified));
+        // Sheets imported before groups existed carry their file in the title
+        // ("Book – Sheet"): when several tables share that prefix they are
+        // sheets of one workbook.
+        let mut prefixes: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for doc in docs.iter().filter(|d| d.group.is_none()) {
+            if let Some((book, _)) = doc.title.split_once(" – ") {
+                *prefixes.entry(book.to_string()).or_default() += 1;
+            }
+        }
+        for doc in &mut docs {
+            if doc.group.is_none()
+                && let Some((book, _)) = doc.title.split_once(" – ")
+                && prefixes.get(book).copied().unwrap_or(0) >= 2
+            {
+                doc.group = Some(book.to_string());
+            }
+        }
+        let appearance = Appearance::load(&prefs);
+        let sidebar = prefs.get::<String>("sidebar").is_none_or(|v| v == "1");
+        // Stored as a percentage ("125" = 125%), like the formula bar shows.
+        let zoom = prefs
+            .get::<String>("zoom")
+            .and_then(|v| v.parse::<f32>().ok())
+            .map_or(1.0, |pct| (pct / 100.0).clamp(0.25, 4.0));
         let mut app = Self {
             docs,
             open: 0,
@@ -139,12 +217,24 @@ impl App {
             input: TextEdit::new(""),
             title: TextEdit::new(""),
             search: TextEdit::new(""),
-            sidebar: true,
+            find: TextEdit::new(""),
+            find_applied: String::new(),
+            find_matches: Vec::new(),
+            find_case: false,
+            find_whole: false,
+            find_formulas: false,
+            find_focus_pending: false,
+            sidebar,
+            zoom,
             popover: None,
             menu: None,
             swipe: Swipe::default(),
             deleted,
             showing_deleted: false,
+            collapsed_groups: Vec::new(),
+            selected_tables: Vec::new(),
+            table_anchor: None,
+            table_cursor: None,
             undeletes: Vec::new(),
             clip: None,
             hold: None,
@@ -153,12 +243,16 @@ impl App {
             viewport: [0.0, 0.0, 900.0, 700.0],
             band: Band::default(),
             prefs,
+            appearance,
+            handle: None,
+            settings_window: None,
             #[cfg(not(target_arch = "wasm32"))]
             link: Default::default(),
             #[cfg(unix)]
             connect: Default::default(),
             #[cfg(unix)]
             updates: Default::default(),
+            sidebar_persisted: sidebar,
             save_at: None,
             unsaved: Vec::new(),
         };
@@ -227,6 +321,9 @@ impl App {
         }
         doc.redo.clear();
         self.touched_at(i, tx);
+        if self.popover == Some(Popover::Find) {
+            self.refind();
+        }
     }
 
     fn touched(&mut self, tx: &mut Tx) {
@@ -274,11 +371,55 @@ impl App {
             std::mem::replace(&mut doc.sel, sel),
         ));
         self.touched(tx);
+        if self.popover == Some(Popover::Find) {
+            self.refind();
+        }
         grid::reveal(self, self.sel().active, tx);
+    }
+
+    /// Sets the zoom, remembering it in prefs for the next launch.
+    pub fn set_zoom(&mut self, zoom: f32) {
+        self.zoom = zoom.clamp(0.25, 4.0);
+        let pct = (self.zoom * 100.0).round() as i32;
+        self.prefs.set("zoom", &pct.to_string()).ok();
+    }
+
+    pub fn zoom_in(&mut self) {
+        if let Some(stop) = ZOOM_STOPS.iter().find(|s| **s > self.zoom + 0.001) {
+            self.set_zoom(*stop);
+        }
+    }
+
+    pub fn zoom_out(&mut self) {
+        if let Some(stop) = ZOOM_STOPS.iter().rev().find(|s| **s < self.zoom - 0.001) {
+            self.set_zoom(*stop);
+        }
     }
 
     /// Writes unsaved edits once they are due. Runs every frame.
     pub fn poll(&mut self, clock: f64, tx: &mut Tx) -> bool {
+        // The sidebar's visibility is remembered across launches, however
+        // it was last changed (toggle, Deleted view, agents panel).
+        if self.sidebar != self.sidebar_persisted {
+            self.sidebar_persisted = self.sidebar;
+            let shown = if self.sidebar { "1" } else { "0" };
+            self.prefs.set("sidebar", &shown.to_string()).ok();
+        }
+        // Typing in the find field cannot call back here, so a changed
+        // query is picked up on the next frame instead; a just-opened bar
+        // takes focus then too, once its field is in the tree.
+        if self.popover == Some(Popover::Find) {
+            if self.find.text != self.find_applied {
+                self.refind();
+            }
+            if self.find_focus_pending {
+                self.find_focus_pending = false;
+                // Not "find": that key is the toolbar button the panel anchors to.
+                tx.focus("find-field", false);
+            }
+        } else {
+            self.find_focus_pending = false;
+        }
         match self.save_at {
             Some(due) if clock >= due => self.save(),
             Some(due) => tx.wake_at(due),
@@ -297,6 +438,140 @@ impl App {
             store::save_ids(&mut self.prefs, &self.docs);
             #[cfg(not(target_arch = "wasm32"))]
             self.tables_saved();
+        }
+    }
+
+    /// Opens or closes the find bar (⌘F), focusing its field when opening.
+    pub fn toggle_find(&mut self, _tx: &mut Tx) {
+        if self.popover == Some(Popover::Find) {
+            self.popover = None;
+            self.find_focus_pending = false;
+        } else {
+            self.popover = Some(Popover::Find);
+            self.refind();
+            self.find_focus_pending = true;
+        }
+    }
+
+    /// Recomputes the open sheet's matches for the current query and options.
+    /// In Values mode a cell matches by what it shows; in Formulas mode by
+    /// its input text. Case-insensitive substring unless the options say
+    /// otherwise. Matches come back in reading order (row, then column).
+    pub fn refind(&mut self) {
+        self.find_applied = self.find.text.clone();
+        let query = self.find.text.clone();
+        if query.is_empty() {
+            self.find_matches = Vec::new();
+            return;
+        }
+        let needle = if self.find_case {
+            query
+        } else {
+            query.to_lowercase()
+        };
+        let sheet = self.sheet();
+        let mut matches = Vec::new();
+        for (&p, cell) in sheet.cells() {
+            let haystack = if self.find_formulas {
+                cell.input.to_string()
+            } else {
+                self.calc.display(sheet, p)
+            };
+            let hit = if self.find_whole {
+                if self.find_case {
+                    haystack == needle
+                } else {
+                    haystack.to_lowercase() == needle
+                }
+            } else if self.find_case {
+                haystack.contains(&needle)
+            } else {
+                haystack.to_lowercase().contains(&needle)
+            };
+            if hit {
+                matches.push(p);
+            }
+        }
+        matches.sort_by_key(|p| (p.row, p.col));
+        self.find_matches = matches;
+    }
+
+    /// Moves the active cell to the next (or previous) match, wrapping
+    /// around, and scrolls it into view. Matches are refreshed first, so
+    /// stepping is never stale even if the sheet changed under the bar.
+    pub fn find_step(&mut self, forward: bool, tx: &mut Tx) {
+        self.refind();
+        if self.find_matches.is_empty() {
+            return;
+        }
+        let at = |p: &Pos| (p.row, p.col);
+        let here = at(&self.sel().active);
+        let pos = if forward {
+            self.find_matches
+                .iter()
+                .find(|p| at(p) > here)
+                .copied()
+                .unwrap_or(self.find_matches[0])
+        } else {
+            self.find_matches
+                .iter()
+                .rev()
+                .find(|p| at(p) < here)
+                .copied()
+                .unwrap_or(*self.find_matches.last().expect("non-empty above"))
+        };
+        // Selecting clears popovers and stepping as a command drops the
+        // field's focus; put both back so the bar survives a step and
+        // Enter keeps stepping from the field.
+        let find_open = self.popover == Some(Popover::Find);
+        self.select(pos, pos);
+        if find_open {
+            self.popover = Some(Popover::Find);
+            self.find_focus_pending = true;
+        }
+        grid::reveal(self, pos, tx);
+    }
+
+    /// Saves now (⌘S): an imported table (and its whole workbook group)
+    /// becomes a Tables table — written to storage and the sync folder —
+    /// and stops carrying the unsaved dot. Until this is pressed, opening
+    /// a file persists nothing, and quitting discards the import unsaved.
+    pub fn explicit_save(&mut self, tx: &mut Tx) {
+        self.settle(tx);
+        let (open_id, group) = (self.doc().id.clone(), self.doc().group.clone());
+        let targets: Vec<String> = self
+            .docs
+            .iter()
+            .filter(|d| {
+                d.unsaved_import && (d.id == open_id || (group.is_some() && d.group == group))
+            })
+            .map(|d| d.id.clone())
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        for doc in &mut self.docs {
+            if targets.contains(&doc.id) {
+                doc.unsaved_import = false;
+            }
+        }
+        for id in &targets {
+            if !self.unsaved.contains(id) {
+                self.unsaved.push(id.clone());
+            }
+        }
+        if self.save_at.is_none() {
+            self.save_at = Some(tx.clock());
+        }
+        self.save();
+    }
+
+    /// Folds or unfolds one workbook group in the sidebar.
+    pub fn toggle_group(&mut self, group: &str) {
+        if let Some(at) = self.collapsed_groups.iter().position(|g| g == group) {
+            self.collapsed_groups.remove(at);
+        } else {
+            self.collapsed_groups.push(group.to_string());
         }
     }
 
@@ -334,6 +609,37 @@ impl App {
         tx.instant();
     }
 
+    /// Puts several new tables at the top of the list, in the order given, and opens
+    /// the first: an imported workbook's sheets, each its own table, grouped
+    /// under their source file. Every one is marked unsaved, so the next save
+    /// writes them all, not just the open one.
+    #[cfg(all(feature = "workbooks", not(target_arch = "wasm32")))]
+    pub fn new_docs(&mut self, docs: Vec<(String, Sheet)>, group: Option<String>, tx: &mut Tx) {
+        if docs.is_empty() {
+            return;
+        }
+        self.swipe.close();
+        self.settle(tx);
+        self.search.clear();
+        self.showing_deleted = false;
+        let count = docs.len();
+        for (title, sheet) in docs.into_iter().rev() {
+            self.add_doc(&title, sheet);
+        }
+        for doc in &mut self.docs[..count] {
+            doc.group = group.clone();
+            doc.unsaved_import = true;
+            if !self.unsaved.contains(&doc.id) {
+                self.unsaved.push(doc.id.clone());
+            }
+        }
+        self.show(0);
+        self.touched(tx);
+        tx.scroll_to_instant(grid::SCROLLER, 0.0, 0.0);
+        tx.blur();
+        tx.instant();
+    }
+
     /// Puts a new table at the top of the list, leaving the open one on screen.
     pub fn add_doc(&mut self, title: &str, sheet: Sheet) {
         let now = now_ms();
@@ -357,6 +663,13 @@ impl App {
     pub fn delete_doc(&mut self, id: &str, tx: &mut Tx) {
         self.swipe.close();
         self.settle(tx);
+        self.selected_tables.retain(|t| t != id);
+        if self.table_anchor.as_deref() == Some(id) {
+            self.table_anchor = None;
+        }
+        if self.table_cursor.as_deref() == Some(id) {
+            self.table_cursor = None;
+        }
         if let Some(i) = self.docs.iter().position(|d| d.id == id) {
             self.remove_doc(i, tx);
             self.undeletes.push(id.into());
@@ -397,6 +710,13 @@ impl App {
         self.swipe.close();
         self.settle(tx);
         self.undeletes.retain(|u| u != id);
+        self.selected_tables.retain(|t| t != id);
+        if self.table_anchor.as_deref() == Some(id) {
+            self.table_anchor = None;
+        }
+        if self.table_cursor.as_deref() == Some(id) {
+            self.table_cursor = None;
+        }
         let doc = self.deleted.remove(k).doc;
         store::save_deleted(&mut self.prefs, &self.deleted);
         if self.deleted.is_empty() {
@@ -419,11 +739,59 @@ impl App {
     pub fn purge(&mut self, id: &str, _: &mut Tx) {
         self.swipe.close();
         self.undeletes.retain(|u| u != id);
+        self.selected_tables.retain(|t| t != id);
+        if self.table_anchor.as_deref() == Some(id) {
+            self.table_anchor = None;
+        }
+        if self.table_cursor.as_deref() == Some(id) {
+            self.table_cursor = None;
+        }
         self.deleted.retain(|d| d.doc.id != id);
         store::remove(&mut self.prefs, id);
         store::save_deleted(&mut self.prefs, &self.deleted);
         if self.deleted.is_empty() {
             self.showing_deleted = false;
+        }
+    }
+
+    /// Purges every selected deleted table for good, after one
+    /// confirmation for the batch (a single table there asks by itself,
+    /// through its menu). Where no dialog can be shown, as in tests and
+    /// browsers, it purges straight away like the single-table path.
+    pub fn purge_selected(&mut self, tx: &mut Tx) {
+        if self.selected_tables.is_empty() {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let n = self.selected_tables.len();
+            let answer = rune::MessageDialog::new(format!(
+                "Are you sure you want to delete {n} tables permanently?"
+            ))
+            .detail("You cannot undo this action.")
+            .button(rune::MessageButton::default_action("Delete"))
+            .button(rune::MessageButton::cancel("Cancel"))
+            .try_show();
+            if answer.is_supported() && answer.clicked() != Some(0) {
+                return;
+            }
+        }
+        let ids = std::mem::take(&mut self.selected_tables);
+        self.table_anchor = None;
+        self.table_cursor = None;
+        for id in &ids {
+            self.purge(id, tx);
+        }
+    }
+
+    /// Brings every selected deleted table back, opening the last one
+    /// each restore lands on, as single restores do.
+    pub fn recover_selected(&mut self, tx: &mut Tx) {
+        let ids = std::mem::take(&mut self.selected_tables);
+        self.table_anchor = None;
+        self.table_cursor = None;
+        for id in &ids {
+            self.restore(id, tx);
         }
     }
 
@@ -494,6 +862,146 @@ impl App {
             self.touched_at(i, tx);
         }
         Ok(())
+    }
+
+    /// The sidebar's rows in display order: standalone tables, and workbook
+    /// groups (header name with its sheet indexes) at their first sheet's
+    /// place. Indices are into `docs`. Search-filtered like [`App::listed`];
+    /// meaningless while showing deleted tables (callers guard).
+    pub fn sidebar_slots(&self) -> Vec<SidebarSlot> {
+        let mut slots: Vec<SidebarSlot> = Vec::new();
+        for doc in self.listed() {
+            let Some(i) = self.docs.iter().position(|d| d.id == doc.id) else {
+                continue;
+            };
+            match &doc.group {
+                Some(group) => {
+                    let mut found = false;
+                    for slot in &mut slots {
+                        if let SidebarSlot::Group(name, kids) = slot
+                            && name == group
+                        {
+                            kids.push(i);
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        slots.push(SidebarSlot::Group(group.clone(), vec![i]));
+                    }
+                }
+                None => slots.push(SidebarSlot::Table(i)),
+            }
+        }
+        slots
+    }
+
+    /// Every table the sidebar shows, in display order, folded groups'
+    /// sheets skipped: the list ⌘↑/⌘↓ walks and ranges are taken over.
+    /// In Recently Deleted these are the deleted tables that match the
+    /// search, in list order (selection there purges/recovers, never opens).
+    pub fn visible_table_ids(&self) -> Vec<String> {
+        if self.showing_deleted {
+            return self.listed().map(|d| d.id.clone()).collect();
+        }
+        let mut ids = Vec::new();
+        for slot in self.sidebar_slots() {
+            match slot {
+                SidebarSlot::Table(i) => ids.push(self.docs[i].id.clone()),
+                SidebarSlot::Group(name, kids) => {
+                    if !self.collapsed_groups.contains(&name) {
+                        ids.extend(kids.into_iter().map(|i| self.docs[i].id.clone()));
+                    }
+                }
+            }
+        }
+        ids
+    }
+
+    /// Drops the sidebar selection and its anchor/cursor.
+    pub fn clear_table_selection(&mut self) {
+        self.selected_tables.clear();
+        self.table_anchor = None;
+        self.table_cursor = None;
+    }
+
+    /// Toggles one table in the sidebar selection (⌘-click).
+    pub fn toggle_table(&mut self, id: &str) {
+        if let Some(at) = self.selected_tables.iter().position(|t| t == id) {
+            self.selected_tables.remove(at);
+        } else {
+            self.selected_tables.push(id.to_string());
+        }
+        self.table_anchor = Some(id.to_string());
+        self.table_cursor = Some(id.to_string());
+    }
+
+    /// Selects the visible tables from the anchor through `id` (⇧-click,
+    /// ⇧⌘↑/⌘↓). The anchor itself does not move.
+    pub fn select_range_to(&mut self, id: &str) {
+        let ids = self.visible_table_ids();
+        let Some(to) = ids.iter().position(|t| t == id) else {
+            return;
+        };
+        let from = self
+            .table_anchor
+            .as_ref()
+            .and_then(|a| ids.iter().position(|t| t == a))
+            .unwrap_or_else(|| ids.iter().position(|t| *t == self.doc().id).unwrap_or(to));
+        let (lo, hi) = (from.min(to), from.max(to));
+        self.selected_tables = ids[lo..=hi].to_vec();
+        self.table_cursor = Some(id.to_string());
+    }
+
+    /// Selects every table the sidebar currently shows (⌘A in selection mode).
+    pub fn select_all_tables(&mut self) {
+        self.selected_tables = self.visible_table_ids();
+    }
+
+    /// Opens the previous/next visible table (⌘↑/⌘↓), or extends the
+    /// selection to it (⇧⌘↑/⌘↓).
+    pub fn move_table(&mut self, step: i32, extend: bool, tx: &mut Tx) {
+        let ids = self.visible_table_ids();
+        if ids.is_empty() {
+            return;
+        }
+        let at = |id: &str| ids.iter().position(|t| t == id);
+        let current = self
+            .table_cursor
+            .as_ref()
+            .and_then(|c| at(c))
+            .unwrap_or_else(|| at(&self.doc().id).unwrap_or(0));
+        let to = (current as i32 + step).clamp(0, ids.len() as i32 - 1) as usize;
+        let target = ids[to].clone();
+        if extend {
+            if self.table_anchor.is_none() {
+                self.table_anchor = Some(ids[current].clone());
+            }
+            self.select_range_to(&target);
+        } else {
+            self.table_anchor = Some(target.clone());
+            self.table_cursor = Some(target.clone());
+            self.selected_tables = vec![target.clone()];
+            self.select_doc(&target, tx);
+        }
+    }
+
+    /// Deletes every selected table, to Recently Deleted like any other
+    /// deletion. The selection is consumed whether or not ids still exist.
+    /// In Recently Deleted the same key purges the selection for good
+    /// (after one confirmation for the batch; see `purge_selected`).
+    pub fn delete_selected(&mut self, tx: &mut Tx) {
+        if self.showing_deleted {
+            self.purge_selected(tx);
+            return;
+        }
+        let ids = std::mem::take(&mut self.selected_tables);
+        self.table_anchor = None;
+        self.table_cursor = None;
+        for id in &ids {
+            self.delete_doc(id, tx);
+        }
+        self.table_cursor = Some(self.doc().id.clone());
     }
 
     /// The tables that match the search, in list order.

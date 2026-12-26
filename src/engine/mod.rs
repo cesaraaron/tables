@@ -9,6 +9,8 @@ pub mod refs;
 pub mod sheet;
 pub mod tailwind;
 pub mod value;
+#[cfg(all(feature = "workbooks", not(target_arch = "wasm32")))]
+pub mod workbook;
 
 #[cfg(test)]
 mod tests;

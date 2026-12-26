@@ -70,9 +70,24 @@ impl App {
         self.swipe.close();
         let (shift, cmd) = (ev.mods.shift, ev.mods.cmd);
         if let Key::Command(c) = &ev.key {
+            // With a sidebar selection, ⌘A selects every visible table
+            // instead of every cell; Esc (below) leaves that mode.
+            if *c == 'a' && !shift && !self.selected_tables.is_empty() {
+                self.select_all_tables();
+                return true;
+            }
             let id = match (c, shift) {
                 ('n', false) => "new",
-                ('\\', _) => "sidebar",
+                ('o', false) => "import",
+                (',', _) => "settings",
+                ('\\', _) | ('/', _) => "sidebar",
+                ('s', false) => "save",
+                ('f', false) => "find",
+                ('g', false) => "find-next",
+                ('g', true) => "find-prev",
+                ('+', _) | ('=', false) => "zoom-in",
+                ('-', _) => "zoom-out",
+                ('0', false) => "zoom-reset",
                 _ if tx.text_focused() => return false,
                 ('z', false) => "undo",
                 ('z', true) | ('y', _) => "redo",
@@ -80,15 +95,40 @@ impl App {
                 ('x', _) => "cut",
                 ('b', _) => "bold",
                 ('i', _) => "italic",
+                ('t', false) => "sum",
                 ('d', _) => "fill-down",
                 ('r', _) => "fill-right",
                 ('a', _) => "select-all",
+                // The number formats Excel puts on ⌘⇧4/5/3.
+                ('$', true) => "currency",
+                ('%', true) => "percent",
+                ('#', true) => "date",
+                // Excel's date/time stamps.
+                (';', false) => "today",
+                (':', _) | (';', true) => "now",
+                ('\'', false) => "copy-above",
                 _ => return false,
             };
             return self.command(id, tx);
         }
         if tx.text_focused() || self.editing.is_some() {
             return false;
+        }
+        // ⌘↑/⌘↓ walk the sidebar's tables (⇧⌘ extends the selection) instead
+        // of jumping around the grid — in Recently Deleted they walk those
+        // tables' selection instead of opening anything.
+        if cmd {
+            match &ev.key {
+                Key::Up => {
+                    self.move_table(-1, shift, tx);
+                    return true;
+                }
+                Key::Down => {
+                    self.move_table(1, shift, tx);
+                    return true;
+                }
+                _ => {}
+            }
         }
         if let Some(step) = grid::arrow(&ev.key) {
             if cmd {
@@ -105,11 +145,17 @@ impl App {
             }
             Key::Enter | Key::Function(2) => self.begin_edit(Place::Cell, None, tx),
             Key::Tab => self.next_col(shift, tx),
+            // With a sidebar selection, ⌫ deletes those tables (to Recently
+            // Deleted, or purges them there); with none, it clears cells.
+            Key::Backspace | Key::Delete if !self.selected_tables.is_empty() => {
+                self.delete_selected(tx);
+            }
             Key::Backspace | Key::Delete => return self.command("clear", tx),
             Key::PageDown => self.go((0, page), shift, tx),
             Key::PageUp => self.go((0, -page), shift, tx),
             Key::Home => self.go((-(crate::engine::refs::MAX_COLS as i32), 0), shift, tx),
             Key::Escape if self.popover.is_some() => self.popover = None,
+            Key::Escape if !self.selected_tables.is_empty() => self.clear_table_selection(),
             Key::Escape if self.showing_deleted => self.showing_deleted = false,
             Key::Escape => self.clip = None,
             _ => return false,
@@ -122,6 +168,33 @@ impl App {
         self.popover = None;
         // These leave a cell being edited as it is.
         match id {
+            "zoom-in" => {
+                self.zoom_in();
+                return true;
+            }
+            "zoom-out" => {
+                self.zoom_out();
+                return true;
+            }
+            "zoom-reset" => {
+                self.set_zoom(1.0);
+                return true;
+            }
+            "find" => {
+                self.toggle_find(tx);
+                return true;
+            }
+            "find-next" | "find-prev" => {
+                if self.popover != Some(Popover::Find) {
+                    self.popover = Some(Popover::Find);
+                }
+                self.find_step(id == "find-next", tx);
+                return true;
+            }
+            "settings" => {
+                crate::settings::open(self, tx);
+                return true;
+            }
             "sidebar" => {
                 self.sidebar = !self.sidebar;
                 return true;
@@ -129,6 +202,7 @@ impl App {
             "deleted" => {
                 self.swipe.close();
                 self.sidebar = true;
+                self.clear_table_selection();
                 self.showing_deleted = !self.showing_deleted && !self.deleted.is_empty();
                 return true;
             }
@@ -185,6 +259,11 @@ impl App {
             "currency" => self.format(Format::Currency, tx),
             "percent" => self.format(Format::Percent, tx),
             "date" => self.format(Format::Date, tx),
+            "date-short" => self.format(Format::DateShort, tx),
+            "date-long" => self.format(Format::DateLong, tx),
+            "date-iso" => self.format(Format::DateIso, tx),
+            "time" => self.format(Format::Time, tx),
+            "datetime" => self.format(Format::DateTime, tx),
             "text" => self.format(Format::Text, tx),
             "more-decimals" => self.decimals(1, tx),
             "fewer-decimals" => self.decimals(-1, tx),
@@ -208,6 +287,10 @@ impl App {
                     Pos::new(r.min.col, active.row),
                 );
             }
+            "save" => self.explicit_save(tx),
+            "today" => self.stamp(false, tx),
+            "now" => self.stamp(true, tx),
+            "copy-above" => self.copy_above(tx),
             "sort-up" | "sort-down" => self.sort(self.sel().active.col, id == "sort-down", tx),
             "header" => self.change(tx, |s| s.header = !s.header),
             "fill-down" => self.fill_edge(true, tx),
@@ -326,6 +409,41 @@ impl App {
             (col(left, left), col(left, r.max.col))
         };
         self.change(tx, |s| s.fill(src, dst));
+    }
+
+    /// Stamps today (⌘;) or the current date and time (⌘⇧;) into the active cell.
+    fn stamp(&mut self, with_time: bool, tx: &mut Tx) {
+        let at = self.sel().active;
+        let serial = if with_time {
+            crate::app::now_serial()
+        } else {
+            crate::app::today_serial()
+        };
+        self.change(tx, |s| {
+            let mut cell = s.cell(at).cloned().unwrap_or_default();
+            cell.input = crate::engine::value::general(serial, 15).into();
+            cell.style.format = Format::Date;
+            s.put(at, cell);
+        });
+    }
+
+    /// Copies the cell above into the active one (⌘'), shifting a formula's
+    /// references down one row, as filling down one cell would.
+    fn copy_above(&mut self, tx: &mut Tx) {
+        let at = self.sel().active;
+        if at.row == 0 {
+            return;
+        }
+        let above = Pos::new(at.col, at.row - 1);
+        let Some(cell) = self.sheet().cell(above).cloned() else {
+            return;
+        };
+        let input = if cell.is_formula() {
+            crate::engine::parse::shift_input(&cell.input, 0, 1)
+        } else {
+            cell.input.to_string()
+        };
+        self.change(tx, |s| s.enter(at, &input));
     }
 
     /// Totals the selection beneath it, or starts a total of the numbers above the active cell.
@@ -479,36 +597,127 @@ impl App {
     #[cfg(not(target_arch = "wasm32"))]
     fn import(&mut self, tx: &mut Tx) {
         let options = rune::FileDialogOptions {
-            title: "Import CSV".into(),
+            title: "Open".into(),
             filters: vec![(
                 "Tables".into(),
-                vec!["csv".into(), "tsv".into(), "txt".into()],
+                vec![
+                    "csv".into(),
+                    "tsv".into(),
+                    "txt".into(),
+                    "xlsx".into(),
+                    "xlsm".into(),
+                    "xlsb".into(),
+                    "xls".into(),
+                    "ods".into(),
+                ],
             )],
             ..Default::default()
         };
         tx.open_file(options, |s: &mut Self, picked, tx| {
             let Ok(Some(path)) = picked else { return };
-            let Ok(text) = std::fs::read(&path) else {
-                return;
-            };
-            let text = String::from_utf8_lossy(&text);
-            let sep = if path.extension().is_some_and(|e| e == "csv") {
-                ','
-            } else {
-                '\t'
-            };
-            let mut sheet = crate::engine::Sheet::default();
-            for (r, row) in delimited::read(&text, sep).iter().enumerate() {
-                for (c, input) in row.iter().enumerate().filter(|(_, i)| !i.is_empty()) {
-                    sheet.enter(Pos::new(c as u32, r as u32), input);
-                }
-            }
-            sheet.header = true;
-            let title = path
-                .file_stem()
-                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-            s.new_doc(&title, sheet, tx);
+            s.open_path(&path, tx);
         });
+    }
+
+    /// Opens one file — from the Open dialog, from Finder (Open With, double-click,
+    /// Dock icon, cold launch) — as new table(s): a delimited file is one table,
+    /// a workbook is one table per worksheet.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_path(&mut self, path: &std::path::Path, tx: &mut Tx) {
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase());
+        match ext.as_deref() {
+            Some("csv" | "tsv" | "txt") => self.open_delimited(path, tx),
+            _ => self.open_workbook(path, tx),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_delimited(&mut self, path: &std::path::Path, tx: &mut Tx) {
+        let Ok(bytes) = std::fs::read(path) else {
+            tx.announce(
+                format!("Couldn’t open {}.", file_name(path)),
+                rune::LiveRegion::Assertive,
+            );
+            return;
+        };
+        let text = delimited::decode(&bytes);
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase());
+        let sep = match ext.as_deref() {
+            // A .tsv is tab-separated by name; .csv defaults to commas but
+            // follows Excel to semicolons where the comma is decimal.
+            Some("tsv") => '\t',
+            _ => delimited::sniff(
+                &text,
+                if ext.as_deref() == Some("csv") {
+                    ','
+                } else {
+                    '\t'
+                },
+            ),
+        };
+        let mut sheet = crate::engine::Sheet::default();
+        for (r, row) in delimited::read(&text, sep).iter().enumerate() {
+            for (c, input) in row.iter().enumerate().filter(|(_, i)| !i.is_empty()) {
+                sheet.enter(Pos::new(c as u32, r as u32), input);
+            }
+        }
+        sheet.header = true;
+        self.new_doc(&file_stem(path), sheet, tx);
+        // Opening a file persists nothing until ⌘S (see `explicit_save`).
+        self.doc_mut().unsaved_import = true;
+    }
+
+    /// Opens a workbook off the main thread, then adds its sheets as tables.
+    /// Without a running window to report back to (cold launch, tests) it reads
+    /// here instead.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "workbooks"))]
+    fn open_workbook(&mut self, path: &std::path::Path, tx: &mut Tx) {
+        let Some(handle) = self.handle.clone() else {
+            return self.open_workbook_now(path, tx);
+        };
+        let stem = file_stem(path);
+        tx.announce(format!("Opening {stem}…"), rune::LiveRegion::Assertive);
+        let path = path.to_path_buf();
+        let work_path = path.clone();
+        let opened = rune::task::spawn("open workbook", move || {
+            let result = crate::engine::workbook::read_imported(&work_path);
+            handle.update(move |s, tx| match result {
+                Ok((sheets, clipped)) => add_workbook(s, &stem, sheets, clipped, tx),
+                Err(why) => tx.announce(why, rune::LiveRegion::Assertive),
+            });
+        });
+        if opened.is_err() {
+            // The pool would not take it; reading here keeps the file opening.
+            let stem = file_stem(path.as_path());
+            match crate::engine::workbook::read_imported(&path) {
+                Ok((sheets, clipped)) => add_workbook(self, &stem, sheets, clipped, tx),
+                Err(why) => tx.announce(why, rune::LiveRegion::Assertive),
+            }
+        }
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "workbooks"))]
+    fn open_workbook_now(&mut self, path: &std::path::Path, tx: &mut Tx) {
+        let stem = file_stem(path);
+        match crate::engine::workbook::read(path) {
+            Ok(book) => {
+                let docs: Vec<(String, crate::engine::Sheet)> = book
+                    .sheets
+                    .into_iter()
+                    .map(|(name, sheet)| (format!("{stem} – {name}"), sheet))
+                    .collect();
+                add_docs(self, docs, Some(stem), book.clipped, tx);
+            }
+            Err(why) => tx.announce(why, rune::LiveRegion::Assertive),
+        }
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), not(feature = "workbooks")))]
+    fn open_workbook(&mut self, _path: &std::path::Path, tx: &mut Tx) {
+        tx.announce(
+            "Opening Excel files is not included in this build.",
+            rune::LiveRegion::Assertive,
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -531,6 +740,60 @@ impl App {
                 tx.announce(format!("Couldn’t export: {e}"), rune::LiveRegion::Assertive);
             }
         });
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn file_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn file_stem(path: &std::path::Path) -> String {
+    path.file_stem()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+}
+
+/// Adds a workbook's worksheets as tables named `Book – Sheet`, and opens the first.
+#[cfg(all(not(target_arch = "wasm32"), feature = "workbooks"))]
+fn add_workbook(
+    app: &mut App,
+    stem: &str,
+    sheets: crate::engine::workbook::ImportedSheets,
+    clipped: bool,
+    tx: &mut Tx,
+) {
+    let docs: Vec<(String, crate::engine::Sheet)> = sheets
+        .into_iter()
+        .map(|(name, cells)| {
+            (
+                format!("{stem} – {name}"),
+                crate::engine::workbook::sheet_from(&cells),
+            )
+        })
+        .collect();
+    add_docs(app, docs, Some(stem.to_string()), clipped, tx);
+}
+
+/// Adds imported tables, opens the first, and says when anything was clipped.
+#[cfg(all(not(target_arch = "wasm32"), feature = "workbooks"))]
+fn add_docs(
+    app: &mut App,
+    docs: Vec<(String, crate::engine::Sheet)>,
+    group: Option<String>,
+    clipped: bool,
+    tx: &mut Tx,
+) {
+    use crate::engine::refs::{MAX_COLS, MAX_ROWS};
+    app.new_docs(docs, group, tx);
+    if clipped {
+        tx.announce(
+            format!(
+                "Only the first {MAX_ROWS} rows and {MAX_COLS} columns of each sheet were imported."
+            ),
+            rune::LiveRegion::Assertive,
+        );
     }
 }
 
@@ -616,6 +879,11 @@ pub fn format_menu(app: &App) -> PopupMenu {
         .item(item("currency", "Currency", Format::Currency))
         .item(item("percent", "Percent", Format::Percent))
         .item(item("date", "Date", Format::Date))
+        .item(item("date-short", "Short Date", Format::DateShort))
+        .item(item("date-long", "Long Date", Format::DateLong))
+        .item(item("date-iso", "ISO Date", Format::DateIso))
+        .item(item("time", "Time", Format::Time))
+        .item(item("datetime", "Date & Time", Format::DateTime))
         .item(item("text", "Plain Text", Format::Text))
         .separator()
         .item(PopupItem::new("more-decimals", "More Decimals"))
@@ -642,7 +910,7 @@ pub fn more_menu(app: &App) -> PopupMenu {
     let m = add_sorts(m, app).separator();
     #[cfg(not(target_arch = "wasm32"))]
     let m = m
-        .item(PopupItem::new("import", "Import CSV…"))
+        .item(PopupItem::new("import", "Open…"))
         .item(PopupItem::new("export", "Export CSV…"));
     m.item(PopupItem::new("copy-csv", "Copy Table as CSV"))
         .separator()

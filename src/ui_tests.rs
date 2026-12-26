@@ -863,3 +863,482 @@ fn a_press_connects_an_installed_app_and_another_disconnects_it() {
     assert!(!std::fs::read_to_string(&kept).unwrap().contains("Tables"));
     std::fs::remove_dir_all(&home).ok();
 }
+
+#[test]
+fn appearance_is_system_until_picked_and_then_it_sticks() {
+    use crate::settings::Appearance;
+    // The test window's system appearance is light.
+    let mut w = Window::open();
+    assert_eq!(w.rt.state.appearance, Appearance::System);
+    assert_eq!(Appearance::load(&w.rt.state.prefs), Appearance::System);
+
+    // The Settings command opens its window (headless keeps the handle).
+    w.rt.update(|app, tx| {
+        app.command("settings", tx);
+    });
+    w.frames(2);
+    assert!(w.rt.state.settings_window.is_some());
+
+    w.rt.update(|app, tx| crate::settings::apply(app, Appearance::Dark, tx));
+    w.frames(2);
+    assert_eq!(w.rt.state.appearance, Appearance::Dark);
+    // Dark even though the system is light, and kept in prefs for the next launch.
+    assert!(crate::theme::theme(w.rt.state.appearance.dark(false)).dark);
+    assert_eq!(Appearance::load(&w.rt.state.prefs), Appearance::Dark);
+
+    w.rt.update(|app, tx| crate::settings::apply(app, Appearance::Light, tx));
+    assert_eq!(Appearance::load(&w.rt.state.prefs), Appearance::Light);
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "workbooks"))]
+#[test]
+fn opening_a_workbook_gives_each_sheet_its_own_table() {
+    let mut w = Window::open();
+    let before = w.rt.state.docs.len();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.xlsx");
+    w.rt.update(|app, tx| app.open_path(&path, tx));
+    w.frames(2);
+    assert_eq!(w.rt.state.docs.len(), before + 2);
+    assert_eq!(w.rt.state.doc().title, "sample – Data Sheet");
+    assert_eq!(w.input("A2"), "42");
+    assert_eq!(w.input("B3"), "=SUM(A2:B2)");
+    assert!(w.rt.state.docs.iter().any(|d| d.title == "sample – Second"));
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "workbooks"))]
+#[test]
+fn workbook_sheets_group_select_and_delete_together() {
+    let mut w = Window::open();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.xlsx");
+    w.rt.update(|app, tx| app.open_path(&path, tx));
+    w.frames(2);
+    // Under one header naming their file.
+    assert!(w.rt.find("group-sample").is_some());
+    let (first, second) = (w.rt.state.docs[0].id.clone(), w.rt.state.docs[1].id.clone());
+    assert_eq!(w.rt.state.doc().group.as_deref(), Some("sample"));
+    let before = w.rt.state.docs.len();
+
+    // The header folds and unfolds its sheets.
+    w.click("group-sample");
+    assert!(w.rt.state.collapsed_groups.contains(&"sample".to_string()));
+    assert!(w.rt.find(&format!("table-{first}")).is_none());
+    w.click("group-sample");
+    assert!(w.rt.state.collapsed_groups.is_empty());
+    assert!(w.rt.find(&format!("table-{first}")).is_some());
+
+    // Selecting the second sheet checks it, counts it on the header, and
+    // raises the batch pill; ⌫ deletes it to Recently Deleted, ⌘Z restores.
+    w.rt.update(|app, _| app.toggle_table(&second.clone()));
+    w.frames(2);
+    assert_eq!(w.rt.state.selected_tables.as_slice(), [second.as_str()]);
+    assert!(w.rt.find(&format!("selected-{second}")).is_some());
+    assert!(w.rt.find("group-selected-sample").is_some());
+    assert!(w.rt.find("selection-pill").is_some());
+    w.press(Key::Delete, Mods::NONE);
+    assert_eq!(w.rt.state.docs.len(), before - 1);
+    assert!(w.rt.state.selected_tables.is_empty());
+    assert!(w.rt.state.deleted.iter().any(|g| g.doc.id == second));
+    assert!(w.rt.find("selection-pill").is_none());
+    w.cmd('z');
+    assert_eq!(w.rt.state.docs.len(), before);
+    assert!(w.rt.state.docs.iter().any(|d| d.id == second));
+
+    // ⌘↓ opens the next table; ⇧⌘↓ extends the selection; Esc clears it.
+    w.press(Key::Down, Mods::CMD);
+    assert_eq!(w.rt.state.doc().id, second);
+    assert_eq!(w.rt.state.selected_tables.as_slice(), [second.as_str()]);
+    let mut event = KeyEvent::from(Key::Down);
+    event.mods.cmd = true;
+    event.mods.shift = true;
+    w.rt.key(event);
+    w.frames(1);
+    assert_eq!(w.rt.state.selected_tables.len(), 2);
+    assert!(w.rt.state.selected_tables.contains(&second));
+    w.press(Key::Escape, Mods::NONE);
+    assert!(w.rt.state.selected_tables.is_empty());
+
+    // ⌘A with a selection selects every visible table instead of every cell.
+    w.rt.update(|app, _| app.toggle_table(&first.clone()));
+    w.cmd('a');
+    assert_eq!(w.rt.state.selected_tables, w.rt.state.visible_table_ids());
+    w.press(Key::Escape, Mods::NONE);
+    assert!(w.rt.state.selected_tables.is_empty());
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "workbooks"))]
+#[test]
+fn opening_a_workbook_does_not_save_until_cmd_s() {
+    let mut w = Window::open();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.xlsx");
+    w.rt.update(|app, tx| app.open_path(&path, tx));
+    w.frames(2);
+    let (first, second) = (w.rt.state.docs[0].id.clone(), w.rt.state.docs[1].id.clone());
+    // Just opened: unsaved, dotted on the sheet and its group — and edits
+    // before the first save do not change that.
+    assert!(w.rt.state.doc().unsaved_import);
+    assert!(w.rt.find(&format!("unsaved-{first}")).is_some());
+    assert!(w.rt.find("group-unsaved-sample").is_some());
+    w.rt.update(|app, tx| app.change(tx, |s| s.enter(pos("A2"), "43")));
+    assert!(w.rt.state.doc().unsaved_import);
+
+    // ⌘S saves the whole workbook group into Tables and clears the dots.
+    w.cmd('s');
+    w.frames(1);
+    assert!(!w.rt.state.doc().unsaved_import);
+    assert!(
+        !w.rt
+            .state
+            .docs
+            .iter()
+            .find(|d| d.id == second)
+            .expect("second sheet")
+            .unsaved_import
+    );
+    assert!(w.rt.find(&format!("unsaved-{first}")).is_none());
+    assert!(w.rt.find("group-unsaved-sample").is_none());
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "workbooks"))]
+#[test]
+fn unsaved_imports_vanish_on_relaunch_saved_ones_stay() {
+    let dir = std::env::temp_dir().join(format!("tables-unsaved-{}", std::process::id()));
+    let path = dir.join("prefs.json");
+    std::fs::create_dir_all(&dir).unwrap();
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let mut tx = rune::Tx::default();
+    let mut app = App::with(Prefs::at(&path));
+    app.open_path(&fixtures.join("sample.xlsx"), &mut tx);
+    app.open_path(&fixtures.join("sample.csv"), &mut tx);
+    assert!(app.docs.iter().any(|d| d.title == "sample – Data Sheet"));
+    // Even a flush attempt writes nothing for unsaved imports.
+    app.poll(0.0, &mut tx);
+    app.save();
+    // ⌘S saves only the open table here (the CSV, its own group of one).
+    app.explicit_save(&mut tx);
+
+    let app = App::with(Prefs::at(&path));
+    assert!(
+        app.docs.iter().any(|d| d.title == "sample"),
+        "the saved CSV table stays"
+    );
+    assert!(
+        !app.docs.iter().any(|d| d.title.starts_with("sample –")),
+        "the unsaved workbook sheets are gone"
+    );
+    assert!(app.docs.iter().all(|d| !d.unsaved_import));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn sheets_imported_before_groups_adopt_their_title_prefix() {
+    // Tables saved by the earlier import have "Book – Sheet" titles and no
+    // group: two sharing a prefix load as one workbook, clean.
+    let dir = std::env::temp_dir().join(format!("tables-groups-{}", std::process::id()));
+    let path = dir.join("prefs.json");
+    std::fs::create_dir_all(&dir).unwrap();
+    let sheet = |text: &str| {
+        let mut s = crate::engine::Sheet::default();
+        s.enter(pos("A1"), text);
+        s
+    };
+    let docs = vec![
+        Doc::new("1".into(), "Book – One".into(), 2, sheet("a")),
+        Doc::new("2".into(), "Book – Two".into(), 1, sheet("b")),
+        Doc::new("3".into(), "Solo – Only".into(), 0, sheet("c")),
+    ];
+    let mut prefs = Prefs::at(&path);
+    for doc in &docs {
+        store::save(&mut prefs, doc);
+    }
+    store::save_ids(&mut prefs, &docs);
+    let app = App::with(Prefs::at(&path));
+    let group = |title: &str| {
+        app.docs
+            .iter()
+            .find(|d| d.title == title)
+            .and_then(|d| d.group.as_deref())
+    };
+    assert_eq!(group("Book – One"), Some("Book"));
+    assert_eq!(group("Book – Two"), Some("Book"));
+    // A lone "A – B" title is somebody's table name, not a workbook.
+    assert_eq!(group("Solo – Only"), None);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "workbooks"))]
+#[test]
+fn deleted_tables_select_recover_and_purge_together() {
+    let mut w = Window::open();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.xlsx");
+    w.rt.update(|app, tx| app.open_path(&path, tx));
+    w.frames(2);
+    let (first, second) = (w.rt.state.docs[0].id.clone(), w.rt.state.docs[1].id.clone());
+    let before = w.rt.state.docs.len();
+    // Save the import so the deletions below are ordinary tables, then
+    // select both sheets and delete them together.
+    w.cmd('s');
+    w.rt.update(|app, _| {
+        app.toggle_table(&second.clone());
+        app.toggle_table(&first.clone());
+    });
+    w.press(Key::Delete, Mods::NONE);
+    assert_eq!(w.rt.state.docs.len(), before - 2);
+    assert!(w.rt.state.deleted.iter().any(|g| g.doc.id == first));
+    assert!(w.rt.state.deleted.iter().any(|g| g.doc.id == second));
+
+    // In Recently Deleted the same selection machinery applies: ⌘A takes
+    // every visible deleted table, and the pill recovers them together.
+    w.rt.update(|app, tx| {
+        app.command("deleted", tx);
+    });
+    w.frames(2);
+    assert!(w.rt.state.showing_deleted);
+    w.rt.update(|app, _| app.toggle_table(&second.clone()));
+    w.frames(1);
+    assert!(w.rt.find("selection-pill").is_some());
+    assert!(w.rt.find("recover-selected").is_some());
+    w.cmd('a');
+    assert_eq!(w.rt.state.selected_tables.len(), 2);
+    w.click("recover-selected");
+    assert!(w.rt.state.docs.iter().any(|d| d.id == first));
+    assert!(w.rt.state.docs.iter().any(|d| d.id == second));
+    assert!(w.rt.state.selected_tables.is_empty());
+
+    // Deleting them again and pressing ⌫ there purges both for good
+    // (headless, where no confirmation dialog can show).
+    w.rt.update(|app, _| {
+        app.toggle_table(&second.clone());
+        app.toggle_table(&first.clone());
+    });
+    w.press(Key::Delete, Mods::NONE);
+    w.rt.update(|app, tx| {
+        app.command("deleted", tx);
+    });
+    w.rt.update(|app, _| {
+        app.toggle_table(&second.clone());
+        app.toggle_table(&first.clone());
+    });
+    w.press(Key::Delete, Mods::NONE);
+    assert!(w.rt.state.deleted.is_empty());
+    assert!(!w.rt.state.docs.iter().any(|d| d.id == first));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn opening_an_excel_csv_puts_commas_between_columns() {
+    use crate::engine::{Format, Value};
+    let mut w = Window::open();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.csv");
+    w.rt.update(|app, tx| app.open_path(&path, tx));
+    w.frames(2);
+    assert_eq!(w.rt.state.doc().title, "sample");
+    assert!(w.rt.state.sheet().header);
+    // Commas split columns; quoted commas and quotes stay inside their cell.
+    assert_eq!(w.input("A2"), "Doe, Jane");
+    assert_eq!(w.input("D2"), "said \"hi\"");
+    assert_eq!(w.input("A3"), "Smith, John");
+    // The grouped number and the date are values, not text.
+    assert_eq!(w.rt.state.calc.value(pos("B2")), Value::Num(1200.0));
+    assert_eq!(w.rt.state.sheet().style(pos("C2")).format, Format::Date);
+    assert_eq!(
+        w.rt.state.calc.value(pos("C2")),
+        Value::Num(crate::engine::date::serial(2024, 1, 2))
+    );
+    assert_eq!(w.rt.state.calc.value(pos("B3")), Value::Num(3.5));
+
+    // The older Excel flavour: semicolons, Windows-1252 accents intact.
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample-ansi.csv");
+    w.rt.update(|app, tx| app.open_path(&path, tx));
+    w.frames(2);
+    assert_eq!(w.rt.state.doc().title, "sample-ansi");
+    assert_eq!(w.input("A2"), "José");
+    assert_eq!(w.input("A3"), "María");
+    assert_eq!(w.rt.state.calc.value(pos("B2")), Value::Num(250.0));
+    assert_eq!(w.rt.state.calc.value(pos("B3")), Value::Num(1000.0));
+}
+
+fn cmd_shift(w: &mut Window, c: char) {
+    let mut event = KeyEvent::from(Key::Command(c));
+    event.mods.cmd = true;
+    event.mods.shift = true;
+    w.rt.key(event);
+    w.frames(1);
+}
+
+#[test]
+fn excel_stamp_and_copy_keys() {
+    use crate::engine::{Format, Value};
+    let mut w = Window::blank();
+    // ⌘/ is the sidebar too (⌘\ has always been).
+    assert!(w.rt.state.sidebar);
+    w.cmd('/');
+    assert!(!w.rt.state.sidebar);
+    w.cmd('/');
+    assert!(w.rt.state.sidebar);
+
+    // ⌘; stamps today as a date; ⌘⇧; stamps the current timestamp.
+    w.cmd(';');
+    assert_eq!(w.rt.state.sheet().style(pos("A1")).format, Format::Date);
+    assert_eq!(
+        w.rt.state.calc.value(pos("A1")),
+        Value::Num(crate::app::today_serial())
+    );
+    cmd_shift(&mut w, ':');
+    let Value::Num(stamp) = w.rt.state.calc.value(pos("A1")) else {
+        panic!("timestamp should be a number");
+    };
+    assert!(stamp >= crate::app::today_serial() && stamp <= crate::app::now_serial() + 1.0);
+
+    // ⌘' copies the cell above, shifting a formula's references down a row.
+    w.rt.update(|app, tx| {
+        app.change(tx, |s| {
+            s.enter(pos("A1"), "=B1");
+            s.enter(pos("A2"), "");
+        });
+    });
+    w.click_cell("A2");
+    w.cmd('\'');
+    assert_eq!(w.input("A2"), "=B2");
+}
+
+#[test]
+fn find_steps_through_matches_in_the_open_sheet() {
+    let mut w = Window::blank();
+    w.keys("Rent\t120\nUtilities\t85\nrent deposit\t45\n");
+    // ⌘F opens the bar and puts the caret in its field.
+    w.cmd('f');
+    w.frames(2);
+    assert_eq!(w.rt.state.popover, Some(crate::app::Popover::Find));
+    assert!(w.rt.find("find-panel").is_some());
+    w.keys("rent");
+    w.frames(2);
+    assert_eq!(
+        w.rt.state.find_matches,
+        [pos("A1"), pos("A3")],
+        "query={:?} applied={:?} popover={:?} editing={:?} pending={}",
+        w.rt.state.find.text,
+        w.rt.state.find_applied,
+        w.rt.state.popover,
+        w.rt.state.editing.as_ref().map(|e| e.place),
+        w.rt.state.find_focus_pending,
+    );
+    assert!(w.rt.find("find-0").is_some());
+
+    // ⌘G steps forward (wrapping), ⇧⌘G back; Enter in the field steps too.
+    w.cmd('g');
+    assert_eq!(w.selected(), "A1");
+    w.cmd('g');
+    assert_eq!(w.selected(), "A3");
+    w.cmd('g');
+    assert_eq!(w.selected(), "A1", "wraps around");
+    let mut event = KeyEvent::from(Key::Command('g'));
+    event.mods.cmd = true;
+    event.mods.shift = true;
+    w.rt.key(event);
+    w.frames(1);
+    assert_eq!(w.selected(), "A3", "shift steps back");
+    w.press(Key::Enter, Mods::NONE);
+    assert_eq!(w.selected(), "A1", "Enter in the field steps forward");
+
+    // Options: case-sensitive "RENT" finds nothing; whole-cell "Rent" one.
+    w.rt.update(|app, _| {
+        app.find.text = "RENT".into();
+        app.find_case = true;
+        app.refind();
+    });
+    assert!(w.rt.state.find_matches.is_empty());
+    w.rt.update(|app, _| {
+        app.find.text = "Rent".into();
+        app.find_whole = true;
+        app.refind();
+    });
+    assert_eq!(w.rt.state.find_matches, [pos("A1")]);
+
+    // Formulas mode searches input text, not displayed results.
+    w.rt.update(|app, tx| {
+        app.change(tx, |s| s.enter(pos("A1"), "=SUM(B1:B2)"));
+        app.find_whole = false;
+        app.find.text = "SUM".into();
+        app.find_case = false;
+        app.find_formulas = true;
+        app.refind();
+    });
+    assert_eq!(w.rt.state.find_matches, [pos("A1")]);
+    w.rt.update(|app, _| {
+        app.find_formulas = false;
+        app.refind();
+    });
+    assert!(w.rt.state.find_matches.is_empty(), "205 is not SUM");
+
+    // Esc closes the bar; highlights go with it.
+    w.press(Key::Escape, Mods::NONE);
+    assert_eq!(w.rt.state.popover, None);
+    assert!(w.rt.find("find-panel").is_none());
+}
+
+#[test]
+fn zoom_steps_and_resets_from_the_keyboard() {
+    let mut w = Window::blank();
+    assert_eq!(w.rt.state.zoom, 1.0);
+    w.cmd('+');
+    assert_eq!(w.rt.state.zoom, 1.1);
+    w.cmd('=');
+    assert_eq!(w.rt.state.zoom, 1.25);
+    // The grid still renders and answers at the new zoom.
+    w.frames(2);
+    assert!(w.rt.find("zoom").is_some());
+    w.cmd('-');
+    assert_eq!(w.rt.state.zoom, 1.1);
+    w.cmd('+');
+    w.cmd('+');
+    w.cmd('+');
+    assert_eq!(w.rt.state.zoom, 1.75);
+    w.cmd('0');
+    assert_eq!(w.rt.state.zoom, 1.0);
+    // Clicking the percentage in the formula bar resets too.
+    w.cmd('+');
+    w.click("zoom");
+    assert_eq!(w.rt.state.zoom, 1.0);
+}
+
+#[test]
+fn sidebar_visibility_and_zoom_survive_a_relaunch() {
+    let dir = std::env::temp_dir().join(format!("tables-prefs-{}", std::process::id()));
+    let path = dir.join("prefs.json");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut tx = rune::Tx::default();
+    let mut app = App::with(Prefs::at(&path));
+    assert!(app.sidebar);
+    assert_eq!(app.zoom, 1.0);
+    app.sidebar = false;
+    app.zoom_in();
+    app.zoom_in();
+    app.poll(0.0, &mut tx);
+    let app = App::with(Prefs::at(&path));
+    assert!(!app.sidebar, "hidden sidebar stays hidden");
+    assert_eq!(app.zoom, 1.25, "zoom is remembered too");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn excel_format_and_total_keys() {
+    use crate::engine::Format;
+    let mut w = Window::blank();
+    w.keys("12\n");
+    w.click_cell("A1");
+    cmd_shift(&mut w, '$');
+    assert_eq!(w.rt.state.sheet().style(pos("A1")).format, Format::Currency);
+    cmd_shift(&mut w, '%');
+    assert_eq!(w.rt.state.sheet().style(pos("A1")).format, Format::Percent);
+    cmd_shift(&mut w, '#');
+    assert_eq!(w.rt.state.sheet().style(pos("A1")).format, Format::Date);
+
+    // ⌘T inserts the total under a selection of numbers.
+    let mut w = Window::blank();
+    w.keys("1\n2\n");
+    w.drag(w.at("A1"), w.at("A2"));
+    w.cmd('t');
+    assert_eq!(w.input("A1"), "1");
+    assert_eq!(w.input("A3"), "=SUM(A1:A2)");
+}

@@ -628,6 +628,22 @@ fn marks(app: &App, t: &Theme, layer: Layer) -> Vec<El> {
                 .radius(2.0),
         );
     }
+    // Every find match in this layer, tinted; the active one carries the
+    // selection outline drawn below (or above, while editing in the bar).
+    if app.popover == Some(crate::app::Popover::Find) {
+        for (i, p) in app.find_matches.iter().enumerate() {
+            let r = Rect::cell(*p);
+            if meets(layer, r) {
+                out.push(
+                    boxed(app, layer, r)
+                        .key(format!("find-{i}"))
+                        .fill(t.accent.alpha(if t.dark { 0.16 } else { 0.10 }))
+                        .border(1.0, t.accent.alpha(0.55))
+                        .radius(2.0),
+                );
+            }
+        }
+    }
     if let Some(e) = &app.editing {
         if app.input.text.starts_with('=') {
             for (i, (reference, _)) in parse::references(&app.input.text).iter().enumerate() {

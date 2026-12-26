@@ -12,7 +12,9 @@ use rune::{AppHandle, MessageButton, MessageDialog, Tx};
 use crate::app::App;
 use crate::connect;
 
-const RELEASES: &str = "https://github.com/taylorotwell/tables/releases";
+/// This fork's releases, never upstream's: the daily check must not replace this build with
+/// upstream's. With nothing published here it finds no newer version and fails quietly.
+const RELEASES: &str = "https://github.com/cesaraaron/tables/releases";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 

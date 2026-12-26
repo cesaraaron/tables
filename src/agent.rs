@@ -130,7 +130,7 @@ pub fn tools() -> Vec<Json> {
                     " Each also comes Pale, Medium or Deep, such as \"Deep Blue\"; the plain name \
                      is the Light shade.",
                 ),
-                "format": {"enum": ["Auto", "Number", "Currency", "Percent", "Date", "Text"]},
+                "format": {"enum": ["Auto", "Number", "Currency", "Percent", "Date", "DateShort", "DateLong", "DateIso", "Time", "DateTime", "Text"]},
                 "decimals": {"type": ["integer", "null"], "minimum": 0, "maximum": 10},
             }),
         ),
