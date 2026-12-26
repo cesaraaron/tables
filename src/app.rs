@@ -18,6 +18,10 @@ use crate::swipe::Swipe;
 pub const APP_ID: &str = "app.tables";
 /// Seconds of quiet after an edit before it's written.
 const SAVE_AFTER: f64 = 0.4;
+/// The zoom levels ⌘+ and ⌘− step through.
+pub const ZOOM_STOPS: [f32; 16] = [
+    0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0,
+];
 const UNDO_LIMIT: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +86,8 @@ pub struct App {
     /// on the next poll, once the panel is in the tree).
     pub find_focus_pending: bool,
     pub sidebar: bool,
+    /// The grid's zoom (1.0 = actual size), from the ⌘+/⌘− stops in `ZOOM_STOPS`.
+    pub zoom: f32,
     pub popover: Option<Popover>,
     /// A context menu on platforms without native ones.
     pub menu: Option<PopupMenuRequest>,
@@ -125,6 +131,8 @@ pub struct App {
     pub connect: crate::connect::Connect,
     #[cfg(unix)]
     pub updates: crate::update::Updates,
+    /// The sidebar visibility last written to prefs; poll re-writes on change.
+    sidebar_persisted: bool,
     /// When unsaved edits are due to be written, on the window's clock.
     save_at: Option<f64>,
     /// The ids of the tables those edits are in.
@@ -195,6 +203,12 @@ impl App {
             }
         }
         let appearance = Appearance::load(&prefs);
+        let sidebar = prefs.get::<String>("sidebar").is_none_or(|v| v == "1");
+        // Stored as a percentage ("125" = 125%), like the formula bar shows.
+        let zoom = prefs
+            .get::<String>("zoom")
+            .and_then(|v| v.parse::<f32>().ok())
+            .map_or(1.0, |pct| (pct / 100.0).clamp(0.25, 4.0));
         let mut app = Self {
             docs,
             open: 0,
@@ -210,7 +224,8 @@ impl App {
             find_whole: false,
             find_formulas: false,
             find_focus_pending: false,
-            sidebar: true,
+            sidebar,
+            zoom,
             popover: None,
             menu: None,
             swipe: Swipe::default(),
@@ -237,6 +252,7 @@ impl App {
             connect: Default::default(),
             #[cfg(unix)]
             updates: Default::default(),
+            sidebar_persisted: sidebar,
             save_at: None,
             unsaved: Vec::new(),
         };
@@ -361,8 +377,34 @@ impl App {
         grid::reveal(self, self.sel().active, tx);
     }
 
+    /// Sets the zoom, remembering it in prefs for the next launch.
+    pub fn set_zoom(&mut self, zoom: f32) {
+        self.zoom = zoom.clamp(0.25, 4.0);
+        let pct = (self.zoom * 100.0).round() as i32;
+        self.prefs.set("zoom", &pct.to_string()).ok();
+    }
+
+    pub fn zoom_in(&mut self) {
+        if let Some(stop) = ZOOM_STOPS.iter().find(|s| **s > self.zoom + 0.001) {
+            self.set_zoom(*stop);
+        }
+    }
+
+    pub fn zoom_out(&mut self) {
+        if let Some(stop) = ZOOM_STOPS.iter().rev().find(|s| **s < self.zoom - 0.001) {
+            self.set_zoom(*stop);
+        }
+    }
+
     /// Writes unsaved edits once they are due. Runs every frame.
     pub fn poll(&mut self, clock: f64, tx: &mut Tx) -> bool {
+        // The sidebar's visibility is remembered across launches, however
+        // it was last changed (toggle, Deleted view, agents panel).
+        if self.sidebar != self.sidebar_persisted {
+            self.sidebar_persisted = self.sidebar;
+            let shown = if self.sidebar { "1" } else { "0" };
+            self.prefs.set("sidebar", &shown.to_string()).ok();
+        }
         // Typing in the find field cannot call back here, so a changed
         // query is picked up on the next frame instead; a just-opened bar
         // takes focus then too, once its field is in the tree.

@@ -121,6 +121,9 @@ fn menus() -> Vec<MenuItem<App>> {
         item!("Table", "Fill Right", "fill-right", "cmd+r"),
         item!("Table", "Insert Total", "sum", "cmd+t"),
         item!("View", "Show or Hide Sidebar", "sidebar", "cmd+\\"),
+        item!("View", "Zoom In", "zoom-in", "cmd+="),
+        item!("View", "Zoom Out", "zoom-out", "cmd+-"),
+        item!("View", "Actual Size", "zoom-reset", "cmd+0"),
     ];
     #[cfg(unix)]
     if cfg!(target_os = "macos") {

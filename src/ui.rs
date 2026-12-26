@@ -25,6 +25,7 @@ pub const ENTRY_W: f32 = SIDEBAR_W - 2.0 * LIST_PAD;
 pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     // Presses in the toolbar leave the keyboard with the grid.
     cx.keyboard_focus_only();
+    cx.zoom(app.zoom);
     let dark = app.appearance.dark(cx.system_dark());
     let t = theme(dark);
     let mut kit = Kit::neutral(dark);
@@ -1251,6 +1252,17 @@ fn formula_bar(app: &App, t: &Theme, hair: f32) -> El {
                 .pr(14.0),
         );
     }
+    bar = bar.child(
+        button(t, "zoom", "Actual Size")
+            .mr(6.0)
+            .on_press(|s: &mut App, _: &mut Tx| s.set_zoom(1.0))
+            .child(
+                text(format!("{}%", (app.zoom * 100.0).round() as i32))
+                    .font(font(12.0, 500.0))
+                    .color(t.muted)
+                    .px(4.0),
+            ),
+    );
     col()
         .w_full()
         .child(el().w_full().h(hair).fill(t.edge))

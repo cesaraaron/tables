@@ -84,6 +84,9 @@ impl App {
                 ('f', false) => "find",
                 ('g', false) => "find-next",
                 ('g', true) => "find-prev",
+                ('+', _) | ('=', false) => "zoom-in",
+                ('-', _) => "zoom-out",
+                ('0', false) => "zoom-reset",
                 _ if tx.text_focused() => return false,
                 ('z', false) => "undo",
                 ('z', true) | ('y', _) => "redo",
@@ -165,6 +168,18 @@ impl App {
         self.popover = None;
         // These leave a cell being edited as it is.
         match id {
+            "zoom-in" => {
+                self.zoom_in();
+                return true;
+            }
+            "zoom-out" => {
+                self.zoom_out();
+                return true;
+            }
+            "zoom-reset" => {
+                self.set_zoom(1.0);
+                return true;
+            }
             "find" => {
                 self.toggle_find(tx);
                 return true;

@@ -1156,6 +1156,50 @@ fn find_steps_through_matches_in_the_open_sheet() {
 }
 
 #[test]
+fn zoom_steps_and_resets_from_the_keyboard() {
+    let mut w = Window::blank();
+    assert_eq!(w.rt.state.zoom, 1.0);
+    w.cmd('+');
+    assert_eq!(w.rt.state.zoom, 1.1);
+    w.cmd('=');
+    assert_eq!(w.rt.state.zoom, 1.25);
+    // The grid still renders and answers at the new zoom.
+    w.frames(2);
+    assert!(w.rt.find("zoom").is_some());
+    w.cmd('-');
+    assert_eq!(w.rt.state.zoom, 1.1);
+    w.cmd('+');
+    w.cmd('+');
+    w.cmd('+');
+    assert_eq!(w.rt.state.zoom, 1.75);
+    w.cmd('0');
+    assert_eq!(w.rt.state.zoom, 1.0);
+    // Clicking the percentage in the formula bar resets too.
+    w.cmd('+');
+    w.click("zoom");
+    assert_eq!(w.rt.state.zoom, 1.0);
+}
+
+#[test]
+fn sidebar_visibility_and_zoom_survive_a_relaunch() {
+    let dir = std::env::temp_dir().join(format!("tables-prefs-{}", std::process::id()));
+    let path = dir.join("prefs.json");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut tx = rune::Tx::default();
+    let mut app = App::with(Prefs::at(&path));
+    assert!(app.sidebar);
+    assert_eq!(app.zoom, 1.0);
+    app.sidebar = false;
+    app.zoom_in();
+    app.zoom_in();
+    app.poll(0.0, &mut tx);
+    let app = App::with(Prefs::at(&path));
+    assert!(!app.sidebar, "hidden sidebar stays hidden");
+    assert_eq!(app.zoom, 1.25, "zoom is remembered too");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn excel_format_and_total_keys() {
     use crate::engine::Format;
     let mut w = Window::blank();
