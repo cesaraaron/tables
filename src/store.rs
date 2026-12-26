@@ -23,6 +23,13 @@ pub struct Doc {
     pub undo: Vec<(Sheet, Selection)>,
     pub redo: Vec<(Sheet, Selection)>,
     pub sel: Selection,
+    /// The file this table was imported from (its stem), when it is one sheet
+    /// of a workbook: sheets of a file list under one sidebar header.
+    pub group: Option<String>,
+    /// The sheet as imported, or as explicitly saved (⌘S), for grouped tables:
+    /// the sidebar dot shows while the sheet differs from it. Runtime only —
+    /// a relaunch starts clean, the saved tables themselves being safe.
+    pub saved_sheet: Option<Sheet>,
 }
 
 /// The active cell, and the opposite corner of the rectangle selected from it.
@@ -52,7 +59,19 @@ impl Doc {
             undo: Vec::new(),
             redo: Vec::new(),
             sel: Selection::cell(Pos::new(0, 0)),
+            group: None,
+            saved_sheet: None,
         }
+    }
+
+    /// Whether this imported sheet has changes not yet explicitly saved.
+    /// Only grouped (imported) tables carry a snapshot, so only they dot.
+    pub fn dirty(&self) -> bool {
+        self.group.is_some()
+            && self
+                .saved_sheet
+                .as_ref()
+                .is_some_and(|saved| *saved != self.sheet)
     }
 
     /// Selects as much of `sel` as is on the sheet.
@@ -71,6 +90,8 @@ impl Doc {
 pub struct Saved {
     pub title: String,
     pub modified: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     header: bool,
     widths: Vec<(u32, f32)>,
     cells: Vec<(u32, u32, String, Style)>,
@@ -81,6 +102,7 @@ impl Saved {
         Self {
             title: doc.title.clone(),
             modified: doc.modified,
+            group: doc.group.clone(),
             header: doc.sheet.header,
             widths: doc.sheet.widths().iter().map(|(c, w)| (*c, *w)).collect(),
             cells: doc
@@ -129,8 +151,10 @@ pub fn load(prefs: &Prefs) -> Option<Vec<Doc>> {
     let ids: String = prefs.get(IDS)?;
     let docs = ids.split_whitespace().filter_map(|id| {
         let saved = Saved::parse(&prefs.get::<String>(&key(id))?)?;
-        let (title, modified) = (saved.title.clone(), saved.modified);
-        Some(Doc::new(id.into(), title, modified, saved.sheet()))
+        let (title, modified, group) = (saved.title.clone(), saved.modified, saved.group.clone());
+        let mut doc = Doc::new(id.into(), title, modified, saved.sheet());
+        doc.group = group;
+        Some(doc)
     });
     Some(docs.collect())
 }
@@ -213,8 +237,10 @@ pub fn load_deleted(prefs: &mut Prefs, now: i64) -> Vec<Deleted> {
         let saved = prefs.get::<String>(&key(id)).and_then(|s| Saved::parse(&s));
         match saved {
             Some(saved) if now - at < KEEP_MS => {
-                let (title, modified) = (saved.title.clone(), saved.modified);
-                let doc = Doc::new(id.into(), title, modified, saved.sheet());
+                let (title, modified, group) =
+                    (saved.title.clone(), saved.modified, saved.group.clone());
+                let mut doc = Doc::new(id.into(), title, modified, saved.sheet());
+                doc.group = group;
                 kept.push(Deleted { doc, at });
             }
             _ => drop(remove(prefs, id)),

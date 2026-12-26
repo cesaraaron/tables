@@ -73,8 +73,9 @@ impl App {
             let id = match (c, shift) {
                 ('n', false) => "new",
                 ('o', false) => "import",
+                ('s', false) => "save",
                 (',', _) => "settings",
-                ('\\', _) => "sidebar",
+                ('\\', _) | ('/', _) => "sidebar",
                 _ if tx.text_focused() => return false,
                 ('z', false) => "undo",
                 ('z', true) | ('y', _) => "redo",
@@ -82,9 +83,18 @@ impl App {
                 ('x', _) => "cut",
                 ('b', _) => "bold",
                 ('i', _) => "italic",
+                ('t', false) => "sum",
                 ('d', _) => "fill-down",
                 ('r', _) => "fill-right",
                 ('a', _) => "select-all",
+                // The number formats Excel puts on ⌘⇧4/5/3.
+                ('$', true) => "currency",
+                ('%', true) => "percent",
+                ('#', true) => "date",
+                // Excel's date/time stamps.
+                (';', false) => "today",
+                (':', _) | (';', true) => "now",
+                ('\'', false) => "copy-above",
                 _ => return false,
             };
             return self.command(id, tx);
@@ -214,6 +224,10 @@ impl App {
                     Pos::new(r.min.col, active.row),
                 );
             }
+            "save" => self.explicit_save(tx),
+            "today" => self.stamp(false, tx),
+            "now" => self.stamp(true, tx),
+            "copy-above" => self.copy_above(tx),
             "sort-up" | "sort-down" => self.sort(self.sel().active.col, id == "sort-down", tx),
             "header" => self.change(tx, |s| s.header = !s.header),
             "fill-down" => self.fill_edge(true, tx),
@@ -332,6 +346,41 @@ impl App {
             (col(left, left), col(left, r.max.col))
         };
         self.change(tx, |s| s.fill(src, dst));
+    }
+
+    /// Stamps today (⌘;) or the current date and time (⌘⇧;) into the active cell.
+    fn stamp(&mut self, with_time: bool, tx: &mut Tx) {
+        let at = self.sel().active;
+        let serial = if with_time {
+            crate::app::now_serial()
+        } else {
+            crate::app::today_serial()
+        };
+        self.change(tx, |s| {
+            let mut cell = s.cell(at).cloned().unwrap_or_default();
+            cell.input = crate::engine::value::general(serial, 15).into();
+            cell.style.format = Format::Date;
+            s.put(at, cell);
+        });
+    }
+
+    /// Copies the cell above into the active one (⌘'), shifting a formula's
+    /// references down one row, as filling down one cell would.
+    fn copy_above(&mut self, tx: &mut Tx) {
+        let at = self.sel().active;
+        if at.row == 0 {
+            return;
+        }
+        let above = Pos::new(at.col, at.row - 1);
+        let Some(cell) = self.sheet().cell(above).cloned() else {
+            return;
+        };
+        let input = if cell.is_formula() {
+            crate::engine::parse::shift_input(&cell.input, 0, 1)
+        } else {
+            cell.input.to_string()
+        };
+        self.change(tx, |s| s.enter(at, &input));
     }
 
     /// Totals the selection beneath it, or starts a total of the numbers above the active cell.
@@ -592,7 +641,7 @@ impl App {
                     .into_iter()
                     .map(|(name, sheet)| (format!("{stem} – {name}"), sheet))
                     .collect();
-                add_docs(self, docs, book.clipped, tx);
+                add_docs(self, docs, Some(stem), book.clipped, tx);
             }
             Err(why) => tx.announce(why, rune::LiveRegion::Assertive),
         }
@@ -659,14 +708,20 @@ fn add_workbook(
             )
         })
         .collect();
-    add_docs(app, docs, clipped, tx);
+    add_docs(app, docs, Some(stem.to_string()), clipped, tx);
 }
 
 /// Adds imported tables, opens the first, and says when anything was clipped.
 #[cfg(all(not(target_arch = "wasm32"), feature = "workbooks"))]
-fn add_docs(app: &mut App, docs: Vec<(String, crate::engine::Sheet)>, clipped: bool, tx: &mut Tx) {
+fn add_docs(
+    app: &mut App,
+    docs: Vec<(String, crate::engine::Sheet)>,
+    group: Option<String>,
+    clipped: bool,
+    tx: &mut Tx,
+) {
     use crate::engine::refs::{MAX_COLS, MAX_ROWS};
-    app.new_docs(docs, tx);
+    app.new_docs(docs, group, tx);
     if clipped {
         tx.announce(
             format!(

@@ -94,6 +94,7 @@ fn menus() -> Vec<MenuItem<App>> {
     let items = vec![
         item!("File", "New Table", "new", "cmd+n"),
         item!("File", "Open…", "import", "cmd+o"),
+        item!("File", "Save", "save", "cmd+s"),
         item!("File", "Export CSV…", "export", "cmd+shift+e"),
         MenuItem::separator().menu("File"),
         item!("File", "Keep Tables in Folder…", "folder"),
@@ -103,9 +104,9 @@ fn menus() -> Vec<MenuItem<App>> {
         MenuItem::separator().menu("Format"),
         item!("Format", "Automatic", "auto"),
         item!("Format", "Number", "number"),
-        item!("Format", "Currency", "currency"),
-        item!("Format", "Percent", "percent"),
-        item!("Format", "Date", "date"),
+        item!("Format", "Currency", "currency", "cmd+shift+$"),
+        item!("Format", "Percent", "percent", "cmd+shift+%"),
+        item!("Format", "Date", "date", "cmd+shift+#"),
         item!("Format", "Plain Text", "text"),
         item!("Table", "Insert Row Above", "row-above"),
         item!("Table", "Insert Row Below", "row-below"),
@@ -119,6 +120,7 @@ fn menus() -> Vec<MenuItem<App>> {
         item!("Table", "Sort Descending", "sort-down"),
         item!("Table", "Fill Down", "fill-down", "cmd+d"),
         item!("Table", "Fill Right", "fill-right", "cmd+r"),
+        item!("Table", "Insert Total", "sum", "cmd+t"),
         item!("View", "Show or Hide Sidebar", "sidebar", "cmd+\\"),
     ];
     #[cfg(unix)]

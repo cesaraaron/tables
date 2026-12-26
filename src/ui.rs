@@ -212,9 +212,7 @@ fn sidebar(app: &App, t: &Theme, kit: &Kit, hair: f32, lights: f32) -> El {
             .map(|g| deleted_entry(app, t, &g.doc, store::KEEP_MS - (now - g.at)))
             .collect()
     } else {
-        (app.listed())
-            .map(|d| entry(app, t, d, d.id == *open, today))
-            .collect()
+        grouped_rows(app, t, today, open)
     };
     let mut list = col()
         .key("list")
@@ -396,16 +394,131 @@ fn storage(app: &App, t: &Theme) -> El {
     })
 }
 
+/// The list of tables: sheets imported from one workbook under a header naming
+/// their file, indented with a guide line; standalone tables as before. A group
+/// takes the place of its most recently edited sheet, so a workbook rises and
+/// falls as one piece however its sheets are edited.
+fn grouped_rows(app: &App, t: &Theme, today: f64, open: &str) -> Vec<El> {
+    enum Slot {
+        Table(usize),
+        Group(String, Vec<usize>),
+    }
+    let mut slots: Vec<Slot> = Vec::new();
+    for doc in app.listed() {
+        let Some(i) = app.docs.iter().position(|d| d.id == doc.id) else {
+            continue;
+        };
+        match &doc.group {
+            Some(group) => {
+                let mut found = false;
+                for slot in &mut slots {
+                    if let Slot::Group(name, kids) = slot
+                        && name == group
+                    {
+                        kids.push(i);
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    slots.push(Slot::Group(group.clone(), vec![i]));
+                }
+            }
+            None => slots.push(Slot::Table(i)),
+        }
+    }
+    let mut rows = Vec::new();
+    for slot in slots {
+        match slot {
+            Slot::Table(i) => {
+                let d = &app.docs[i];
+                rows.push(entry(app, t, d, d.id == open, today));
+            }
+            Slot::Group(name, kids) => {
+                let dirty = kids.iter().any(|&i| app.docs[i].dirty());
+                rows.push(group_header(app, t, &name, dirty));
+                if !app.collapsed_groups.contains(&name) {
+                    for i in kids {
+                        let d = &app.docs[i];
+                        rows.push(kid_row(app, t, d, d.id == open, today));
+                    }
+                }
+            }
+        }
+    }
+    rows
+}
+
+/// One workbook in the list: its file name, a fold chevron, and a dot while
+/// any of its sheets is modified. Pressing it folds or unfolds its sheets.
+fn group_header(app: &App, t: &Theme, name: &str, dirty: bool) -> El {
+    let folded = app.collapsed_groups.iter().any(|g| g == name);
+    let title = name.to_string();
+    let mut header = row()
+        .key(format!("group-{name}"))
+        .role("button")
+        .label(name.to_string())
+        .focusable(true)
+        .w_full()
+        .h(26.0)
+        .px(10.0)
+        .gap(6.0)
+        .items_center()
+        .radius(8.0)
+        .hover(t.hover)
+        .on_press(move |s: &mut App| s.toggle_group(&title))
+        .child(
+            text(if folded { "▸" } else { "▾" })
+                .font(font(10.0, 400.0))
+                .color(t.muted)
+                .w(12.0)
+                .align(Align::Center),
+        )
+        .child(
+            text(name)
+                .font(font(12.0, 600.0))
+                .color(t.muted)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    if dirty {
+        header = header.child(
+            el().key(format!("group-dirty-{name}"))
+                .size(8.0, 8.0)
+                .radius(4.0)
+                .fill(t.accent)
+                .mx(4.0),
+        );
+    }
+    header
+}
+
+/// A sheet inside its workbook group: the entry, indented behind a guide line.
+fn kid_row(app: &App, t: &Theme, d: &Doc, open: bool, today: f64) -> El {
+    row()
+        .key(format!("kid-{}", d.id))
+        .w_full()
+        .ml(12.0)
+        .child(el().w(1.0).h_full().fill(t.edge).ml(5.0))
+        .child(entry(app, t, d, open, today).grow(1.0).min_w(0.0))
+}
+
 /// The fill of the open table's row in the list.
 fn selected_fill(t: &Theme) -> Color {
     t.accent.alpha(if t.dark { 0.28 } else { 0.18 })
 }
 
 fn entry(app: &App, t: &Theme, d: &Doc, open: bool, today: f64) -> El {
-    let title = if open {
+    let shown = if open {
         app.title.text.trim()
     } else {
         d.title.as_str()
+    };
+    // A grouped sheet lists by its sheet name; the group header carries the file.
+    let title = match &d.group {
+        Some(group) => shown.strip_prefix(&format!("{group} – ")).unwrap_or(shown),
+        None => shown,
     };
     let title = if title.is_empty() { "Untitled" } else { title };
     let (id, menu_id) = (d.id.clone(), d.id.clone());
@@ -461,6 +574,22 @@ fn entry(app: &App, t: &Theme, d: &Doc, open: bool, today: f64) -> El {
         e.fill(selected_fill(t))
     } else {
         e.hover(t.hover)
+    };
+    // The dot of an imported sheet edited since it was last saved (⌘S).
+    let e = if d.dirty() {
+        row()
+            .w_full()
+            .items_center()
+            .child(e.grow(1.0).min_w(0.0))
+            .child(
+                el().key(format!("dirty-{}", d.id))
+                    .size(8.0, 8.0)
+                    .radius(4.0)
+                    .fill(t.accent)
+                    .mx(6.0),
+            )
+    } else {
+        e
     };
     swipeable(app, d, e)
 }

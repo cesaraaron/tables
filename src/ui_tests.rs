@@ -905,6 +905,82 @@ fn opening_a_workbook_gives_each_sheet_its_own_table() {
     assert!(w.rt.state.docs.iter().any(|d| d.title == "sample – Second"));
 }
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "workbooks"))]
+#[test]
+fn workbook_sheets_group_and_dot_until_saved() {
+    let mut w = Window::open();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.xlsx");
+    w.rt.update(|app, tx| app.open_path(&path, tx));
+    w.frames(2);
+    // Under one header naming their file, clean at first.
+    assert!(w.rt.find("group-sample").is_some());
+    let id = w.rt.state.doc().id.clone();
+    assert_eq!(w.rt.state.doc().group.as_deref(), Some("sample"));
+    assert!(!w.rt.state.doc().dirty());
+    assert!(w.rt.find(&format!("dirty-{id}")).is_none());
+
+    // An edit dots the sheet and its group; undoing the edit undots them.
+    w.rt.update(|app, tx| app.change(tx, |s| s.enter(pos("A2"), "43")));
+    w.frames(2);
+    assert!(w.rt.state.doc().dirty());
+    assert!(w.rt.find(&format!("dirty-{id}")).is_some());
+    assert!(w.rt.find("group-dirty-sample").is_some());
+    w.cmd('z');
+    assert!(!w.rt.state.doc().dirty());
+
+    // ⌘S saves in Tables and clears the dot; the edit itself stays.
+    w.rt.update(|app, tx| app.change(tx, |s| s.enter(pos("A2"), "44")));
+    assert!(w.rt.state.doc().dirty());
+    w.cmd('s');
+    assert!(!w.rt.state.doc().dirty());
+    assert_eq!(w.input("A2"), "44");
+
+    // The header folds and unfolds its sheets.
+    w.click("group-sample");
+    assert!(w.rt.state.collapsed_groups.contains(&"sample".to_string()));
+    assert!(w.rt.find(&format!("table-{id}")).is_none());
+    w.click("group-sample");
+    assert!(w.rt.state.collapsed_groups.is_empty());
+    assert!(w.rt.find(&format!("table-{id}")).is_some());
+}
+
+#[test]
+fn sheets_imported_before_groups_adopt_their_title_prefix() {
+    // Tables saved by the earlier import have "Book – Sheet" titles and no
+    // group: two sharing a prefix load as one workbook, clean.
+    let dir = std::env::temp_dir().join(format!("tables-groups-{}", std::process::id()));
+    let path = dir.join("prefs.json");
+    std::fs::create_dir_all(&dir).unwrap();
+    let sheet = |text: &str| {
+        let mut s = crate::engine::Sheet::default();
+        s.enter(pos("A1"), text);
+        s
+    };
+    let docs = vec![
+        Doc::new("1".into(), "Book – One".into(), 2, sheet("a")),
+        Doc::new("2".into(), "Book – Two".into(), 1, sheet("b")),
+        Doc::new("3".into(), "Solo – Only".into(), 0, sheet("c")),
+    ];
+    let mut prefs = Prefs::at(&path);
+    for doc in &docs {
+        store::save(&mut prefs, doc);
+    }
+    store::save_ids(&mut prefs, &docs);
+    let app = App::with(Prefs::at(&path));
+    let group = |title: &str| {
+        app.docs
+            .iter()
+            .find(|d| d.title == title)
+            .and_then(|d| d.group.as_deref())
+    };
+    assert_eq!(group("Book – One"), Some("Book"));
+    assert_eq!(group("Book – Two"), Some("Book"));
+    // A lone "A – B" title is somebody's table name, not a workbook.
+    assert_eq!(group("Solo – Only"), None);
+    assert!(app.docs.iter().all(|d| !d.dirty()));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn opening_an_excel_csv_puts_commas_between_columns() {
@@ -938,4 +1014,70 @@ fn opening_an_excel_csv_puts_commas_between_columns() {
     assert_eq!(w.input("A3"), "María");
     assert_eq!(w.rt.state.calc.value(pos("B2")), Value::Num(250.0));
     assert_eq!(w.rt.state.calc.value(pos("B3")), Value::Num(1000.0));
+}
+
+fn cmd_shift(w: &mut Window, c: char) {
+    let mut event = KeyEvent::from(Key::Command(c));
+    event.mods.cmd = true;
+    event.mods.shift = true;
+    w.rt.key(event);
+    w.frames(1);
+}
+
+#[test]
+fn excel_stamp_and_copy_keys() {
+    use crate::engine::{Format, Value};
+    let mut w = Window::blank();
+    // ⌘/ is the sidebar too (⌘\ has always been).
+    assert!(w.rt.state.sidebar);
+    w.cmd('/');
+    assert!(!w.rt.state.sidebar);
+    w.cmd('/');
+    assert!(w.rt.state.sidebar);
+
+    // ⌘; stamps today as a date; ⌘⇧; stamps the current timestamp.
+    w.cmd(';');
+    assert_eq!(w.rt.state.sheet().style(pos("A1")).format, Format::Date);
+    assert_eq!(
+        w.rt.state.calc.value(pos("A1")),
+        Value::Num(crate::app::today_serial())
+    );
+    cmd_shift(&mut w, ':');
+    let Value::Num(stamp) = w.rt.state.calc.value(pos("A1")) else {
+        panic!("timestamp should be a number");
+    };
+    assert!(stamp >= crate::app::today_serial() && stamp <= crate::app::now_serial() + 1.0);
+
+    // ⌘' copies the cell above, shifting a formula's references down a row.
+    w.rt.update(|app, tx| {
+        app.change(tx, |s| {
+            s.enter(pos("A1"), "=B1");
+            s.enter(pos("A2"), "");
+        });
+    });
+    w.click_cell("A2");
+    w.cmd('\'');
+    assert_eq!(w.input("A2"), "=B2");
+}
+
+#[test]
+fn excel_format_and_total_keys() {
+    use crate::engine::Format;
+    let mut w = Window::blank();
+    w.keys("12\n");
+    w.click_cell("A1");
+    cmd_shift(&mut w, '$');
+    assert_eq!(w.rt.state.sheet().style(pos("A1")).format, Format::Currency);
+    cmd_shift(&mut w, '%');
+    assert_eq!(w.rt.state.sheet().style(pos("A1")).format, Format::Percent);
+    cmd_shift(&mut w, '#');
+    assert_eq!(w.rt.state.sheet().style(pos("A1")).format, Format::Date);
+
+    // ⌘T inserts the total under a selection of numbers.
+    let mut w = Window::blank();
+    w.keys("1\n2\n");
+    w.drag(w.at("A1"), w.at("A2"));
+    w.cmd('t');
+    assert_eq!(w.input("A1"), "1");
+    assert_eq!(w.input("A3"), "=SUM(A1:A2)");
 }

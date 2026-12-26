@@ -75,6 +75,8 @@ pub struct App {
     pub deleted: Vec<Deleted>,
     /// The list shows the deleted tables instead.
     pub showing_deleted: bool,
+    /// Workbook groups (by source file) collapsed in the sidebar.
+    pub collapsed_groups: Vec<String>,
     /// Tables deleted since the last edit, which Undo brings back, last one first.
     undeletes: Vec<String>,
     pub clip: Option<Clip>,
@@ -120,6 +122,12 @@ pub fn now_serial() -> f64 {
     (ms + offset) as f64 / 86_400_000.0 + date::UNIX_EPOCH
 }
 
+/// Today's date as a serial, without the time of day.
+pub fn today_serial() -> f64 {
+    let l = LocalTime::at(now_ms());
+    date::serial(i64::from(l.year), i64::from(l.month), i64::from(l.day))
+}
+
 impl App {
     pub fn launch() -> Self {
         Self::with(Prefs::open(APP_ID))
@@ -139,6 +147,27 @@ impl App {
             ));
         }
         docs.sort_by_key(|d| std::cmp::Reverse(d.modified));
+        // Sheets imported before groups existed carry their file in the title
+        // ("Book – Sheet"): when several tables share that prefix they are
+        // sheets of one workbook. Grouped tables start clean, as imported.
+        let mut prefixes: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for doc in docs.iter().filter(|d| d.group.is_none()) {
+            if let Some((book, _)) = doc.title.split_once(" – ") {
+                *prefixes.entry(book.to_string()).or_default() += 1;
+            }
+        }
+        for doc in &mut docs {
+            if doc.group.is_none()
+                && let Some((book, _)) = doc.title.split_once(" – ")
+                && prefixes.get(book).copied().unwrap_or(0) >= 2
+            {
+                doc.group = Some(book.to_string());
+            }
+            if doc.group.is_some() {
+                doc.saved_sheet = Some(doc.sheet.clone());
+            }
+        }
         let appearance = Appearance::load(&prefs);
         let mut app = Self {
             docs,
@@ -154,6 +183,7 @@ impl App {
             swipe: Swipe::default(),
             deleted,
             showing_deleted: false,
+            collapsed_groups: Vec::new(),
             undeletes: Vec::new(),
             clip: None,
             hold: None,
@@ -312,6 +342,30 @@ impl App {
         }
     }
 
+    /// Saves now (⌘S): flushes pending edits to storage at once, and marks the
+    /// open table — with its whole workbook group, when it has one — as the
+    /// saved state the sidebar dot is measured against. Imported workbooks
+    /// are not written back: this saves in Tables, not in the source file.
+    pub fn explicit_save(&mut self, tx: &mut Tx) {
+        self.settle(tx);
+        let (open_id, group) = (self.doc().id.clone(), self.doc().group.clone());
+        for doc in &mut self.docs {
+            let belongs = doc.id == open_id || (group.is_some() && doc.group == group);
+            if belongs && doc.group.is_some() {
+                doc.saved_sheet = Some(doc.sheet.clone());
+            }
+        }
+    }
+
+    /// Folds or unfolds one workbook group in the sidebar.
+    pub fn toggle_group(&mut self, group: &str) {
+        if let Some(at) = self.collapsed_groups.iter().position(|g| g == group) {
+            self.collapsed_groups.remove(at);
+        } else {
+            self.collapsed_groups.push(group.to_string());
+        }
+    }
+
     /// Leaves whatever is being edited, keeping it.
     pub fn settle(&mut self, tx: &mut Tx) {
         self.commit(tx);
@@ -347,10 +401,12 @@ impl App {
     }
 
     /// Puts several new tables at the top of the list, in the order given, and opens
-    /// the first: an imported workbook's sheets, each its own table. Every one of
-    /// them is marked unsaved, so the next save writes them all, not just the open one.
+    /// the first: an imported workbook's sheets, each its own table, grouped
+    /// under their source file and clean (the dot appears once one is edited).
+    /// Every one is marked unsaved, so the next save writes them all, not just
+    /// the open one.
     #[cfg(all(feature = "workbooks", not(target_arch = "wasm32")))]
-    pub fn new_docs(&mut self, docs: Vec<(String, Sheet)>, tx: &mut Tx) {
+    pub fn new_docs(&mut self, docs: Vec<(String, Sheet)>, group: Option<String>, tx: &mut Tx) {
         if docs.is_empty() {
             return;
         }
@@ -362,7 +418,9 @@ impl App {
         for (title, sheet) in docs.into_iter().rev() {
             self.add_doc(&title, sheet);
         }
-        for doc in &self.docs[..count] {
+        for doc in &mut self.docs[..count] {
+            doc.group = group.clone();
+            doc.saved_sheet = Some(doc.sheet.clone());
             if !self.unsaved.contains(&doc.id) {
                 self.unsaved.push(doc.id.clone());
             }

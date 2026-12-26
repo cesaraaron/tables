@@ -22,6 +22,7 @@ pub fn write(rows: impl IntoIterator<Item = Vec<String>>, sep: char) -> String {
     out
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The separator a delimited file most likely uses: whichever of comma,
 /// semicolon and tab appears most in its first line outside quotes. Excel
 /// writes semicolons where the comma is the decimal separator, so a `.csv`
@@ -48,6 +49,7 @@ pub fn sniff(text: &str, fallback: char) -> char {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The text of a delimited file: UTF-8 when it is UTF-8 (Excel's "CSV UTF-8",
 /// BOM and all — [`read`] strips the BOM), else Windows-1252, which older
 /// Excel saves use, where accented letters are single bytes that lossy
@@ -65,6 +67,7 @@ pub fn decode(bytes: &[u8]) -> String {
         .collect()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Windows-1252 for 0x80..=0x9F (0xA0..=0xFF are the same codepoints in Unicode).
 const CP1252: [char; 32] = [
     '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
@@ -112,6 +115,7 @@ pub fn read(text: &str, sep: char) -> Vec<Vec<String>> {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn sniffing_finds_the_separator_excel_used() {
         // The default for a .csv is the comma.
@@ -129,6 +133,7 @@ mod tests {
         assert_eq!(read("a;b;c", sniff("a;b;c", ',')), [["a", "b", "c"]]);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn decode_keeps_utf8_and_reads_windows_1252() {
         assert_eq!(decode("José €".as_bytes()), "José €");
@@ -136,6 +141,7 @@ mod tests {
         assert_eq!(decode(b"Jos\xe9, \x93s\xed\x94 5\x80"), "José, “sí” 5€");
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn an_excel_csv_reads_as_rows_and_columns() {
         // BOM, CRLF, a quoted comma, a doubled quote and a grouped number.
