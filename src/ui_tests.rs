@@ -1216,12 +1216,7 @@ fn find_steps_through_matches_in_the_open_sheet() {
     assert_eq!(
         w.rt.state.find_matches,
         [pos("A1"), pos("A3")],
-        "query={:?} applied={:?} popover={:?} editing={:?} pending={}",
-        w.rt.state.find.text,
-        w.rt.state.find_applied,
-        w.rt.state.popover,
-        w.rt.state.editing.as_ref().map(|e| e.place),
-        w.rt.state.find_focus_pending,
+        "case-insensitive substring over displayed values"
     );
     assert!(w.rt.find("find-0").is_some());
 
@@ -1341,4 +1336,129 @@ fn excel_format_and_total_keys() {
     w.cmd('t');
     assert_eq!(w.input("A1"), "1");
     assert_eq!(w.input("A3"), "=SUM(A1:A2)");
+}
+
+fn ctrl_key(w: &mut Window, key: Key, shift: bool) {
+    let mut event = KeyEvent::from(key);
+    event.mods.ctrl = true;
+    event.mods.shift = shift;
+    w.rt.key(event);
+    w.frames(1);
+}
+
+#[test]
+fn filter_by_selected_value_hides_other_rows() {
+    let mut w = Window::blank();
+    w.keys("Item\tNote\tAmount\nRent\tOffice\t120\nUtilities\tElectric\t85\nRent\tStorage\t45\n");
+    w.rt.update(|app, tx| app.change(tx, |s| s.header = true));
+    w.click_cell("B2");
+    w.rt.update(|app, tx| app.filter_by_selected(tx));
+    w.frames(2);
+    let sheet = w.rt.state.sheet();
+    assert!(!sheet.is_hidden(1), "Office row shows");
+    assert!(sheet.is_hidden(2), "Electric row hides");
+    assert!(sheet.is_hidden(3), "Storage row hides");
+    // The gutter compresses: hidden rows draw no number.
+    assert!(w.rt.find("row-1").is_some());
+    assert!(w.rt.find("row-2").is_none());
+    assert!(
+        w.rt.find("filter-chip-x-1").is_some(),
+        "the criteria chip shows"
+    );
+
+    // The chip clears just this column; ⌘⇧L then toggles mode off entirely.
+    w.click("filter-chip-x-1");
+    assert!(w.rt.state.sheet().hidden_rows.is_empty());
+    assert!(w.rt.state.doc().filter_mode, "arrows stay after chip clear");
+    cmd_shift(&mut w, 'l');
+    assert!(!w.rt.state.doc().filter_mode);
+}
+
+#[test]
+fn filter_dropdown_unchecks_values_and_applies() {
+    let mut w = Window::blank();
+    w.keys("Item\tNote\tAmount\nRent\tOffice\t120\nUtilities\tElectric\t85\nRent\tStorage\t45\n");
+    w.rt.update(|app, tx| app.change(tx, |s| s.header = true));
+    // ⌘⇧L turns the funnels on without hiding anything.
+    cmd_shift(&mut w, 'l');
+    assert!(w.rt.state.doc().filter_mode);
+    assert!(w.rt.state.sheet().hidden_rows.is_empty());
+    assert!(w.rt.find("filter-1").is_some(), "funnel on column B");
+
+    w.rt.update(|app, _| app.open_filter_dropdown(1));
+    w.frames(2);
+    assert_eq!(w.rt.state.popover, Some(crate::app::Popover::Filter(1)));
+    // Distinct values are Electric, Office, Storage (alphabetical): the
+    // first checklist row is Electric; untick it and OK.
+    assert!(w.rt.find("filter-value-1-0").is_some());
+    w.click("filter-value-1-0");
+    assert!(!w.rt.state.filter_pending.iter().any(|v| v == "Electric"));
+    w.click("filter-ok");
+    let sheet = w.rt.state.sheet();
+    assert!(sheet.is_hidden(2), "Electric row hides");
+    assert!(!sheet.is_hidden(1) && !sheet.is_hidden(3));
+    assert_eq!(
+        w.rt.state.doc().filters.get(&1).map(|v| v.len()),
+        Some(2),
+        "Office and Storage stay ticked"
+    );
+
+    // Reopening ticks the saved criteria; Esc discards without applying.
+    w.rt.update(|app, _| app.open_filter_dropdown(1));
+    w.frames(1);
+    assert!(w.rt.state.filter_pending.iter().any(|v| v == "Office"));
+    w.press(Key::Escape, Mods::NONE);
+    assert_eq!(w.rt.state.popover, None);
+}
+
+#[test]
+fn ctrl_arrows_extend_and_ctrl_minus_plus_shift_cells() {
+    let mut w = Window::blank();
+    w.keys("1\t2\t3\n4\t5\t6\n7\t8\t9\n");
+    // ⌃⇧↓ extends the selection to the edge of the filled run.
+    w.click_cell("A1");
+    ctrl_key(&mut w, Key::Down, true);
+    assert_eq!(w.selected(), "A1:A3");
+    ctrl_key(&mut w, Key::Right, true);
+    assert_eq!(w.selected(), "A1:C3");
+
+    // ⌃− on a partial selection opens the picker; OK (up) pulls cells up.
+    w.click_cell("B2");
+    ctrl_key(&mut w, Key::Text("-".to_string()), false);
+    assert_eq!(w.rt.state.popover, Some(crate::app::Popover::ShiftDelete));
+    w.click("shift-ok");
+    assert_eq!(w.input("B2"), "8");
+    assert_eq!(w.input("B3"), "");
+    assert_eq!(w.input("A2"), "4", "other columns untouched");
+
+    // ⌃+ on a single cell opens the insert picker; OK (down) pushes down.
+    w.click_cell("B2");
+    ctrl_key(&mut w, Key::Text("+".to_string()), false);
+    assert_eq!(w.rt.state.popover, Some(crate::app::Popover::ShiftInsert));
+    w.click("shift-ok");
+    assert_eq!(w.input("B2"), "");
+    assert_eq!(w.input("B3"), "8");
+
+    // ⌃− on a whole selected row deletes the row outright (no picker).
+    w.rt.update(|app, _| {
+        app.select(pos("A2"), crate::engine::Pos::new(25, 1));
+    });
+    ctrl_key(&mut w, Key::Text("-".to_string()), false);
+    assert_eq!(w.rt.state.popover, None, "whole rows need no picker");
+    assert_eq!(w.input("A2"), "7", "row 3 became row 2");
+}
+
+#[test]
+fn print_panel_opens_with_cmd_p() {
+    let mut w = Window::blank();
+    w.keys("Item\tNote\nRent\tOffice\n");
+    w.cmd('p');
+    w.frames(2);
+    assert_eq!(w.rt.state.popover, Some(crate::app::Popover::Print));
+    assert!(w.rt.find("print-panel").is_some());
+    assert!(w.rt.find("print-go").is_some());
+    assert!(w.rt.find("print-save-pdf").is_some());
+    // Printing headless submits nowhere but must not panic and closes the panel.
+    w.click("print-go");
+    assert_eq!(w.rt.state.popover, None);
 }

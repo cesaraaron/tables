@@ -4,7 +4,7 @@
 //! undo keeps whole sheets instead of inverse operations.
 
 use std::cell::Cell as StdCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
@@ -234,8 +234,20 @@ pub struct Sheet {
     widths: Rc<BTreeMap<u32, f32>>,
     /// The first row stays in view while the rest scrolls, and sorting leaves it alone.
     pub header: bool,
+    /// Rows hidden by a filter: not drawn, not printed, not found. Undo
+    /// snapshots carry them with the contents they were taken from.
+    pub hidden_rows: BTreeSet<u32>,
     cols: u32,
     rows: u32,
+}
+
+/// Which way cells shift for the partial-selection Insert/Delete (⌃+/⌃−).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shift {
+    Up,
+    Down,
+    Left,
+    Right,
 }
 
 impl Default for Sheet {
@@ -244,6 +256,7 @@ impl Default for Sheet {
             cells: Rc::default(),
             widths: Rc::default(),
             header: false,
+            hidden_rows: BTreeSet::new(),
             cols: START_COLS,
             rows: START_ROWS,
         }
@@ -269,6 +282,16 @@ impl Sheet {
 
     pub fn input(&self, p: Pos) -> &str {
         self.cells.get(&p).map_or("", |c| &c.input)
+    }
+
+    /// Whether a filter hides this row.
+    pub fn is_hidden(&self, row: u32) -> bool {
+        self.hidden_rows.contains(&row)
+    }
+
+    /// Rows hidden by a filter, in order.
+    pub fn hidden(&self) -> &BTreeSet<u32> {
+        &self.hidden_rows
     }
 
     pub fn style(&self, p: Pos) -> Style {
@@ -404,6 +427,32 @@ impl Sheet {
                     .collect(),
             );
         }
+        if !edit.cols {
+            // Hidden rows travel with the rows they hide.
+            self.hidden_rows = self
+                .hidden_rows
+                .iter()
+                .filter_map(|&row| {
+                    if edit.count >= 0 {
+                        let to = if row >= edit.at {
+                            row + edit.count as u32
+                        } else {
+                            row
+                        };
+                        (to < MAX_ROWS).then_some(to)
+                    } else {
+                        let gone = (-edit.count) as u32;
+                        if row >= edit.at + gone {
+                            Some(row - gone)
+                        } else if row >= edit.at {
+                            None
+                        } else {
+                            Some(row)
+                        }
+                    }
+                })
+                .collect();
+        }
         let resize = |n: u32, min: u32, max: u32| {
             (i64::from(n) + edit.count).clamp(i64::from(min), i64::from(max)) as u32
         };
@@ -424,6 +473,67 @@ impl Sheet {
 
     /// The part of a selection a sort reorders: its filled rows, without the header or a total
     /// that closes them.
+    /// Shifts cells inside `r` one rectangle's worth in `dir`, Excel's
+    /// partial-selection Insert/Delete: Up/Left delete the rectangle and
+    /// pull what lies beyond it back along its lanes; Down/Right open a
+    /// blank rectangle and push what lies beyond it away. Formula
+    /// references in moved cells are not adjusted (v1), and any filter
+    /// is cleared by the caller, whose criteria no longer line up.
+    pub fn shift_cells(&mut self, r: Rect, dir: Shift) {
+        let cells = Rc::make_mut(&mut self.cells);
+        match dir {
+            Shift::Up | Shift::Down => {
+                let h = r.rows();
+                for col in r.min.col..=r.max.col {
+                    let moving: Vec<(u32, Cell)> = cells
+                        .range(Pos::new(col, r.min.row)..=Pos::new(col, MAX_ROWS - 1))
+                        .map(|(p, c)| (p.row, c.clone()))
+                        .collect();
+                    cells.retain(|p, _| p.col != col || p.row < r.min.row);
+                    for (row, c) in moving {
+                        let to = match dir {
+                            Shift::Up => row.wrapping_sub(h),
+                            _ => row + h,
+                        };
+                        // Up drops the rectangle's own cells (row < min + h
+                        // of the moving set); Down keeps everything, bounded.
+                        let kept = match dir {
+                            Shift::Up => row > r.max.row && to >= r.min.row,
+                            _ => to < MAX_ROWS,
+                        };
+                        if kept {
+                            cells.insert(Pos::new(col, to), c);
+                        }
+                    }
+                }
+            }
+            Shift::Left | Shift::Right => {
+                let w = r.cols();
+                let in_rows = |p: &Pos| (r.min.row..=r.max.row).contains(&p.row);
+                let moving: Vec<(Pos, Cell)> = cells
+                    .iter()
+                    .filter(|&(p, _)| in_rows(p) && p.col >= r.min.col)
+                    .map(|(&p, c)| (p, c.clone()))
+                    .collect();
+                cells.retain(|p, _| !in_rows(p) || p.col < r.min.col);
+                for (p, c) in moving {
+                    let to = match dir {
+                        Shift::Left => p.col.wrapping_sub(w),
+                        _ => p.col + w,
+                    };
+                    let kept = match dir {
+                        Shift::Left => p.col > r.max.col && to >= r.min.col,
+                        _ => to < MAX_COLS,
+                    };
+                    if kept {
+                        cells.insert(Pos::new(to, p.row), c);
+                    }
+                }
+            }
+        }
+        self.grow();
+    }
+
     pub fn sort_within(&self, r: Rect) -> Option<Rect> {
         let mut r = self.trim(r);
         if self.header && r.min.row == 0 {
@@ -470,6 +580,10 @@ impl Sheet {
 
     /// Reorders the rows of `region` by one column. Empty cells always sort last.
     pub fn sort(&mut self, region: Rect, col: u32, descending: bool, values: &Values) {
+        // Sorting clears any filter: hidden rows stay hidden by position
+        // would silently scramble which rows show, and criteria are not
+        // re-applied after a sort in this version.
+        self.hidden_rows.clear();
         let key = |row: u32| {
             values
                 .get(&Pos::new(col, row))

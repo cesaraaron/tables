@@ -168,3 +168,28 @@ Note: `gh repo fork taylorotwell/tables --clone --remote` fails on this `gh`
   ~/Desktop/app.tables-prefs-backup-20261225-230301.json, prev build in
   ~/.Trash/Tables-prev-20261225-230301.app; duti confirms xlsx/csv still
   default to Tables after reinstall. 88 tests pass. Commit 4dabfa0.
+
+## Round 7 (mockups v2 in Rex pane reviewed first, then implemented)
+
+- Print (Cmd-P, Popover::Print anchored to toolbar "more"): hand-rolled
+  vector PDF in src/print_sheet.rs (Helvetica widths table, cp1252 strings,
+  pagination/fit/repeat-header/B&W/header-footer tokens), handed to Rune's
+  native dialog (rune::print::print_pdf, main thread) or Save PDF. Full
+  option set as mocked: area, actual%/fit-to, margin presets+custom steppers,
+  paper/orientation, gridlines, repeat header, B&W, header/footer, page count.
+- Filter: Sheet.hidden_rows (in undo snapshots, splice-remapped, sort clears,
+  shift-cells clears criteria), Doc.filters (col -> allowed displayed values)
+  + filter_mode persisted in Saved (serde defaults). Grid display mapping:
+  Layer.y compresses past hidden, row_at_disp inverts, step() skips hidden,
+  reveal/gutter/layer loops use display positions. Find skips hidden rows.
+  UI: header funnels (grid letters), dropdown popover (sort rows, search,
+  checklist with counts + blanks, OK/Cancel pending until apply), formula-bar
+  criteria chips with per-column clear. Keys: Cmd/Ctrl+Shift+L toggle
+  (arrows-only first press), right-click Filter by Selected Value/Clear.
+- Insert/Delete: Sheet::shift_cells (Up/Down/Left/Right within rect);
+  whole rows/cols via splice direct, partial via Popover shift picker
+  (anchored to grid scroller top-center). Keys Ctrl+minus / Ctrl+plus
+  (physical Ctrl arrives as Text on Mac — handled before the Command block).
+- Edge keys: Ctrl+Arrows jump, Ctrl+Shift+Arrows extend-to-edge (all dirs);
+  Cmd+Shift+Arrows keep table-selection extension.
+- 96 tests pass. Reinstalled 2026-12-28 (see git log for commit).

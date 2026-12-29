@@ -13,6 +13,7 @@ mod engine;
 mod grid;
 #[cfg(unix)]
 mod mcp;
+mod print_sheet;
 mod samples;
 mod settings;
 mod store;
@@ -95,6 +96,7 @@ fn menus() -> Vec<MenuItem<App>> {
         item!("File", "New Table", "new", "cmd+n"),
         item!("File", "Open…", "import", "cmd+o"),
         item!("File", "Save", "save", "cmd+s"),
+        item!("File", "Print…", "print", "cmd+p"),
         item!("File", "Export CSV…", "export", "cmd+shift+e"),
         MenuItem::separator().menu("File"),
         item!("File", "Keep Tables in Folder…", "folder"),

@@ -78,6 +78,10 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
             Popover::Agents => agents(app, &t, hair),
             Popover::TextColor | Popover::Fill => palette(app, &t, p),
             Popover::Find => find_panel(app, &t),
+            Popover::Print => print_panel(app, &t),
+            Popover::Filter(col) => filter_panel(app, &t, col),
+            Popover::ShiftDelete => shift_panel(app, &t, true),
+            Popover::ShiftInsert => shift_panel(app, &t, false),
         });
     }
     if let Some(req) = &app.menu {
@@ -1362,6 +1366,40 @@ fn formula_bar(app: &App, t: &Theme, hair: f32) -> El {
                 .pr(14.0),
         );
     }
+    for (&col, allowed) in &app.doc().filters {
+        let joined = allowed.join(", ");
+        let shown: String = if joined.chars().count() > 24 {
+            format!("{}…", joined.chars().take(24).collect::<String>())
+        } else {
+            joined
+        };
+        bar = bar.child(
+            row()
+                .key(format!("filter-chip-{col}"))
+                .gap(4.0)
+                .items_center()
+                .h(22.0)
+                .px(8.0)
+                .radius(11.0)
+                .fill(t.accent.alpha(0.16))
+                .child(
+                    text(format!("{}: {}", crate::engine::col_name(col), shown))
+                        .font(font(11.0, 500.0))
+                        .color(t.text)
+                        .truncate()
+                        .max_w(180.0),
+                )
+                .child(
+                    el().key(format!("filter-chip-x-{col}"))
+                        .role("button")
+                        .label("Clear filter on this column")
+                        .size(14.0, 14.0)
+                        .center()
+                        .on_press(move |s: &mut App, tx: &mut Tx| s.clear_filter_column(col, tx))
+                        .child(text("✕").font(font(10.0, 400.0)).color(t.muted)),
+                ),
+        );
+    }
     bar = bar.child(
         button(t, "zoom", "Actual Size")
             .mr(6.0)
@@ -1600,6 +1638,762 @@ fn agents(app: &App, t: &Theme, hair: f32) -> El {
         .anchored("agents", Side::Top, Align::Start, 6.0)
         .on_escape(|s: &mut App, _| s.popover = None)
         .child(list)
+}
+
+/// A −/+ stepper: decrease button, the shown value, increase button.
+fn stepper(
+    t: &Theme,
+    key: &str,
+    shown: String,
+    dec: impl Fn(&mut App) + 'static,
+    inc: impl Fn(&mut App) + 'static,
+) -> El {
+    row()
+        .key(key.to_string())
+        .gap(2.0)
+        .items_center()
+        .child(
+            button(t, &format!("{key}-dec"), "Decrease")
+                .on_press(move |s: &mut App, _: &mut Tx| dec(s))
+                .child(text("−").font(font(14.0, 400.0)).color(t.text)),
+        )
+        .child(
+            text(shown)
+                .font(font(12.0, 500.0))
+                .color(t.text)
+                .w(44.0)
+                .align(Align::Center),
+        )
+        .child(
+            button(t, &format!("{key}-inc"), "Increase")
+                .on_press(move |s: &mut App, _: &mut Tx| inc(s))
+                .child(text("+").font(font(14.0, 400.0)).color(t.text)),
+        )
+}
+
+/// A segmented row of choice chips; `act` receives the chosen index.
+fn seg_row(t: &Theme, key: &str, choices: &[&str], current: usize, act: fn(&mut App, usize)) -> El {
+    row()
+        .key(key.to_string())
+        .gap(4.0)
+        .items_center()
+        .children(choices.iter().enumerate().map(|(i, label)| {
+            let on = i == current;
+            let chip = button(t, &format!("{key}-{i}"), label).checked(on);
+            let chip = if on { chip.fill(on_fill(t)) } else { chip };
+            chip.on_press(move |s: &mut App, _: &mut Tx| act(s, i))
+                .child(text(*label).font(font(12.0, 500.0)).color(if on {
+                    t.text
+                } else {
+                    t.muted
+                }))
+        }))
+}
+
+/// The print panel (⌘P): what to print and at what scale, then the native
+/// macOS print dialog (or Save PDF…) does the rest.
+fn print_panel(app: &App, t: &Theme) -> El {
+    use crate::print_sheet::{MarginPreset, Orientation, Paper, PrintArea, ScaleMode};
+    let s = &app.print;
+    let pages = crate::print_sheet::page_count(app, s);
+    let lab = |label: &str| {
+        text(label.to_string())
+            .font(font(12.5, 400.0))
+            .color(t.muted)
+            .w(92.0)
+    };
+    let chip = |key: &'static str, label: &'static str, on: bool, act: fn(&mut App)| {
+        let chip = button(t, key, label).checked(on);
+        let chip = if on { chip.fill(on_fill(t)) } else { chip };
+        chip.on_press(move |s: &mut App, _: &mut Tx| act(s)).child(
+            text(label)
+                .font(font(12.0, 500.0))
+                .color(if on { t.text } else { t.muted }),
+        )
+    };
+    panel(t)
+        .key("print-panel")
+        .role("dialog")
+        .label("Print")
+        .anchored("more", Side::Bottom, Align::End, 6.0)
+        .on_escape(|s: &mut App, _| s.popover = None)
+        .child(
+            col()
+                .w(500.0)
+                .padding(14.0)
+                .gap(8.0)
+                .child(
+                    text(format!(
+                        "Print — {}",
+                        if app.doc().title.is_empty() {
+                            "Untitled"
+                        } else {
+                            &app.doc().title
+                        }
+                    ))
+                    .font(font(13.0, 600.0))
+                    .color(t.text),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(lab("Print area"))
+                        .child(chip(
+                            "print-area-used",
+                            "Used range",
+                            s.area == PrintArea::Used,
+                            |a: &mut App| a.print.area = PrintArea::Used,
+                        ))
+                        .child(chip(
+                            "print-area-selection",
+                            "Selection",
+                            s.area == PrintArea::Selection,
+                            |a: &mut App| a.print.area = PrintArea::Selection,
+                        )),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(lab("Scale"))
+                        .child(chip(
+                            "print-scale-actual",
+                            "Actual size",
+                            s.scale_mode == ScaleMode::Actual,
+                            |a: &mut App| a.print.scale_mode = ScaleMode::Actual,
+                        ))
+                        .child(stepper(
+                            t,
+                            "print-pct",
+                            format!("{}%", s.scale_pct),
+                            |a: &mut App| {
+                                a.print.scale_pct = (a.print.scale_pct.saturating_sub(10)).max(10)
+                            },
+                            |a: &mut App| a.print.scale_pct = (a.print.scale_pct + 10).min(400),
+                        ))
+                        .child(chip(
+                            "print-scale-fit",
+                            "Fit to",
+                            s.scale_mode == ScaleMode::Fit,
+                            |a: &mut App| a.print.scale_mode = ScaleMode::Fit,
+                        ))
+                        .child(stepper(
+                            t,
+                            "print-fit-w",
+                            format!("{} wide", s.fit_w),
+                            |a: &mut App| a.print.fit_w = a.print.fit_w.saturating_sub(1).max(1),
+                            |a: &mut App| a.print.fit_w = (a.print.fit_w + 1).min(16),
+                        ))
+                        .child(text("×").color(t.muted))
+                        .child(stepper(
+                            t,
+                            "print-fit-h",
+                            format!("{} tall", s.fit_h),
+                            |a: &mut App| a.print.fit_h = a.print.fit_h.saturating_sub(1),
+                            |a: &mut App| a.print.fit_h = (a.print.fit_h + 1).min(16),
+                        )),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(lab("Margins"))
+                        .child(seg_row(
+                            t,
+                            "print-margins",
+                            &["Normal ½″", "Narrow ¼″", "Custom…"],
+                            match s.margins {
+                                MarginPreset::Normal => 0,
+                                MarginPreset::Narrow => 1,
+                                MarginPreset::Custom => 2,
+                            },
+                            |a: &mut App, i: usize| {
+                                a.print.set_preset(match i {
+                                    0 => MarginPreset::Normal,
+                                    1 => MarginPreset::Narrow,
+                                    _ => MarginPreset::Custom,
+                                });
+                            },
+                        )),
+                )
+                .children(
+                    (s.margins == MarginPreset::Custom)
+                        .then(|| {
+                            row()
+                                .w_full()
+                                .gap(8.0)
+                                .items_center()
+                                .child(lab("Top / Right"))
+                                .child(stepper(
+                                    t,
+                                    "print-m-top",
+                                    format!("{:.2}″", s.margin_in[0]),
+                                    |a: &mut App| {
+                                        a.print.margin_in[0] = (a.print.margin_in[0] - 0.1).max(0.0)
+                                    },
+                                    |a: &mut App| {
+                                        a.print.margin_in[0] = (a.print.margin_in[0] + 0.1).min(3.0)
+                                    },
+                                ))
+                                .child(stepper(
+                                    t,
+                                    "print-m-right",
+                                    format!("{:.2}″", s.margin_in[1]),
+                                    |a: &mut App| {
+                                        a.print.margin_in[1] = (a.print.margin_in[1] - 0.1).max(0.0)
+                                    },
+                                    |a: &mut App| {
+                                        a.print.margin_in[1] = (a.print.margin_in[1] + 0.1).min(3.0)
+                                    },
+                                ))
+                                .child(lab("Bottom / Left"))
+                                .child(stepper(
+                                    t,
+                                    "print-m-bottom",
+                                    format!("{:.2}″", s.margin_in[2]),
+                                    |a: &mut App| {
+                                        a.print.margin_in[2] = (a.print.margin_in[2] - 0.1).max(0.0)
+                                    },
+                                    |a: &mut App| {
+                                        a.print.margin_in[2] = (a.print.margin_in[2] + 0.1).min(3.0)
+                                    },
+                                ))
+                                .child(stepper(
+                                    t,
+                                    "print-m-left",
+                                    format!("{:.2}″", s.margin_in[3]),
+                                    |a: &mut App| {
+                                        a.print.margin_in[3] = (a.print.margin_in[3] - 0.1).max(0.0)
+                                    },
+                                    |a: &mut App| {
+                                        a.print.margin_in[3] = (a.print.margin_in[3] + 0.1).min(3.0)
+                                    },
+                                ))
+                        })
+                        .into_iter()
+                        .collect::<Vec<_>>(),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(lab("Paper"))
+                        .child(seg_row(
+                            t,
+                            "print-paper",
+                            &["Letter", "A4", "Legal"],
+                            match s.paper {
+                                Paper::Letter => 0,
+                                Paper::A4 => 1,
+                                Paper::Legal => 2,
+                            },
+                            |a: &mut App, i: usize| {
+                                a.print.paper = match i {
+                                    0 => Paper::Letter,
+                                    1 => Paper::A4,
+                                    _ => Paper::Legal,
+                                };
+                            },
+                        ))
+                        .child(text("Orientation").font(font(12.5, 400.0)).color(t.muted))
+                        .child(seg_row(
+                            t,
+                            "print-orientation",
+                            &["Auto", "Portrait", "Landscape"],
+                            match s.orientation {
+                                Orientation::Auto => 0,
+                                Orientation::Portrait => 1,
+                                Orientation::Landscape => 2,
+                            },
+                            |a: &mut App, i: usize| {
+                                a.print.orientation = match i {
+                                    0 => Orientation::Auto,
+                                    1 => Orientation::Portrait,
+                                    _ => Orientation::Landscape,
+                                };
+                            },
+                        )),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(lab("Options"))
+                        .child(chip(
+                            "print-gridlines",
+                            "Gridlines",
+                            s.gridlines,
+                            |a: &mut App| a.print.gridlines = !a.print.gridlines,
+                        ))
+                        .child(chip(
+                            "print-repeat",
+                            "Repeat header row",
+                            s.repeat_header,
+                            |a: &mut App| a.print.repeat_header = !a.print.repeat_header,
+                        ))
+                        .child(chip(
+                            "print-bw",
+                            "Black & white",
+                            s.black_white,
+                            |a: &mut App| a.print.black_white = !a.print.black_white,
+                        )),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(lab("Header"))
+                        .child(
+                            row()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .h(28.0)
+                                .px(8.0)
+                                .items_center()
+                                .radius(8.0)
+                                .fill(t.field)
+                                .child(
+                                    text_input(&app.print_header, font(13.0, 400.0))
+                                        .key("print-header")
+                                        .label("Header")
+                                        .placeholder("Header text", t.muted)
+                                        .single_line()
+                                        .color(t.text)
+                                        .caret(t.accent, t.accent.alpha(0.25))
+                                        .align_y(Align::Center)
+                                        .no_focus_ring()
+                                        .grow(1.0)
+                                        .h_full()
+                                        .on_edit(|s: &mut App| &mut s.print_header),
+                                ),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(lab("Footer"))
+                        .child(
+                            row()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .h(28.0)
+                                .px(8.0)
+                                .items_center()
+                                .radius(8.0)
+                                .fill(t.field)
+                                .child(
+                                    text_input(&app.print_footer, font(13.0, 400.0))
+                                        .key("print-footer")
+                                        .label("Footer")
+                                        .placeholder("Page &P of &N", t.muted)
+                                        .single_line()
+                                        .color(t.text)
+                                        .caret(t.accent, t.accent.alpha(0.25))
+                                        .align_y(Align::Center)
+                                        .no_focus_ring()
+                                        .grow(1.0)
+                                        .h_full()
+                                        .on_edit(|s: &mut App| &mut s.print_footer),
+                                ),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(
+                            text(if pages == 0 {
+                                "Nothing to print".to_string()
+                            } else {
+                                format!("≈ {pages} pages")
+                            })
+                            .font(font(12.0, 400.0))
+                            .color(t.muted)
+                            .grow(1.0),
+                        )
+                        .child(
+                            button(t, "print-save-pdf", "Save PDF…")
+                                .fill(t.field)
+                                .on_press(|s: &mut App, tx: &mut Tx| save_pdf(s, tx))
+                                .child(text("Save PDF…").font(font(12.0, 600.0)).color(t.text)),
+                        )
+                        .child(
+                            button(t, "print-cancel", "Cancel")
+                                .fill(t.field)
+                                .on_press(|s: &mut App| s.popover = None)
+                                .child(text("Cancel").font(font(12.0, 600.0)).color(t.text)),
+                        )
+                        .child(
+                            button(t, "print-go", "Print")
+                                .fill(t.accent)
+                                .on_press(|s: &mut App, tx: &mut Tx| print_now(s, tx))
+                                .child(text("Print").font(font(12.0, 600.0)).color(t.on_accent)),
+                        ),
+                ),
+        )
+}
+
+/// Builds the PDF and hands it to the native print dialog. Runs on the main
+/// thread, as Rune's macOS printing requires.
+fn print_now(app: &mut App, tx: &mut Tx) {
+    let settings = app.print.clone();
+    match crate::print_sheet::build_pdf(app, &settings) {
+        Ok(bytes) => {
+            app.popover = None;
+            let job = if app.doc().title.is_empty() {
+                "Untitled".to_string()
+            } else {
+                app.doc().title.clone()
+            };
+            let (cw, ch) = crate::print_sheet::layout(app, &settings).map_or((0.0, 0.0), |l| {
+                (
+                    (l.area.min.col..=l.area.max.col)
+                        .map(|c| app.sheet().width(c))
+                        .sum(),
+                    l.rows.len() as f32 * crate::grid::ROW_H,
+                )
+            });
+            let opts = settings.rune_options(&job, cw, ch);
+            match rune::print::print_pdf(bytes, opts) {
+                Ok(rune::print::PrintOutcome::Unsupported) => {
+                    tx.announce(
+                        "Printing is not available in this environment.",
+                        rune::LiveRegion::Assertive,
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => tx.announce(format!("Couldn’t print: {e}"), rune::LiveRegion::Assertive),
+            }
+        }
+        Err(e) => tx.announce(e, rune::LiveRegion::Assertive),
+    }
+}
+
+/// Builds the same PDF and writes it where the person picks.
+fn save_pdf(app: &mut App, tx: &mut Tx) {
+    let settings = app.print.clone();
+    let Ok(bytes) = crate::print_sheet::build_pdf(app, &settings) else {
+        tx.announce(
+            "There is nothing to print.".to_string(),
+            rune::LiveRegion::Assertive,
+        );
+        return;
+    };
+    let name = if app.doc().title.is_empty() {
+        "Untitled"
+    } else {
+        &app.doc().title
+    };
+    let options = rune::FileDialogOptions {
+        title: "Save PDF".into(),
+        file_name: Some(format!("{}.pdf", name.replace(['/', ':'], "-"))),
+        ..Default::default()
+    };
+    tx.save_file(options, move |_: &mut App, picked, tx| {
+        if let Ok(Some(path)) = picked
+            && let Err(e) = std::fs::write(&path, &bytes)
+        {
+            tx.announce(
+                format!("Couldn’t save PDF: {e}"),
+                rune::LiveRegion::Assertive,
+            );
+        }
+    });
+}
+
+/// A column's filter dropdown, anchored to its header funnel: sort rows, a
+/// value search, the checklist of distinct values with counts, OK/Cancel.
+/// Ticks are pending until OK (`App::filter_pending`).
+fn filter_panel(app: &App, t: &Theme, column: u32) -> El {
+    use crate::engine::col_name;
+    let values = app.filter_values(column);
+    let q = app.filter_search.text.to_lowercase();
+    let shown: Vec<&(String, usize)> = values
+        .iter()
+        .filter(|(v, _)| q.is_empty() || v.to_lowercase().contains(&q))
+        .collect();
+    let all_ticked = values.iter().all(|(v, _)| app.filter_pending.contains(v));
+    let check = |key: String, ticked: bool| {
+        let box_el = el()
+            .key(key)
+            .size(15.0, 15.0)
+            .radius(4.0)
+            .center()
+            .border(1.0, t.muted);
+        if ticked {
+            box_el
+                .fill(t.accent)
+                .child(icon(&icons::CHECK, 10.0).color(t.on_accent))
+        } else {
+            box_el
+        }
+    };
+    let sort_row = |key: &'static str, label: &'static str, descending: bool| {
+        row()
+            .key(key)
+            .role("button")
+            .label(label.to_string())
+            .w_full()
+            .h(26.0)
+            .px(8.0)
+            .items_center()
+            .radius(6.0)
+            .hover(t.hover)
+            .on_press(move |s: &mut App, tx: &mut Tx| {
+                s.sort_column(column, descending, tx);
+                s.popover = None;
+            })
+            .child(text(label).font(font(13.0, 400.0)).color(t.text))
+    };
+    let list_rows: Vec<El> = shown
+        .iter()
+        .take(500)
+        .enumerate()
+        .map(|(i, (value, count))| {
+            let ticked = app.filter_pending.contains(value);
+            let shown_value = if value.is_empty() {
+                "(Blanks)".to_string()
+            } else {
+                (*value).clone()
+            };
+            let value = (*value).clone();
+            row()
+                .key(format!("filter-value-{column}-{i}"))
+                .role("button")
+                .label(shown_value.clone())
+                .checked(ticked)
+                .focusable(true)
+                .w_full()
+                .h(26.0)
+                .px(8.0)
+                .gap(8.0)
+                .items_center()
+                .radius(6.0)
+                .hover(t.hover)
+                .on_press(move |s: &mut App| {
+                    if let Some(at) = s.filter_pending.iter().position(|v| *v == value) {
+                        s.filter_pending.remove(at);
+                    } else {
+                        s.filter_pending.push(value.clone());
+                    }
+                })
+                .child(check(format!("filter-check-{column}-{i}"), ticked))
+                .child(
+                    text(shown_value)
+                        .font(font(13.0, 400.0))
+                        .color(t.text)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    text(count.to_string())
+                        .font(font(11.0, 400.0))
+                        .color(t.muted),
+                )
+        })
+        .collect();
+    panel(t)
+        .key("filter-dropdown")
+        .role("dialog")
+        .label(format!("Filter Column {}", col_name(column)))
+        .anchored(format!("col-{column}"), Side::Bottom, Align::Start, 4.0)
+        .on_escape(|s: &mut App, _| s.popover = None)
+        .child(
+            col()
+                .w(250.0)
+                .padding(8.0)
+                .child(sort_row("filter-sort-asc", "Sort Ascending", false))
+                .child(sort_row("filter-sort-desc", "Sort Descending", true))
+                .child(el().w_full().h(1.0).fill(t.edge).my(6.0))
+                .child(
+                    row()
+                        .w_full()
+                        .h(28.0)
+                        .px(8.0)
+                        .gap(6.0)
+                        .items_center()
+                        .radius(8.0)
+                        .fill(t.field)
+                        .child(icon(&icons::SEARCH, 13.0).color(t.muted))
+                        .child(
+                            text_input(&app.filter_search, font(13.0, 400.0))
+                                .key("filter-search")
+                                .label("Search values")
+                                .placeholder("Search values", t.muted)
+                                .single_line()
+                                .color(t.text)
+                                .caret(t.accent, t.accent.alpha(0.25))
+                                .align_y(Align::Center)
+                                .no_focus_ring()
+                                .grow(1.0)
+                                .h_full()
+                                .on_edit(|s: &mut App| &mut s.filter_search),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("filter-select-all")
+                        .role("button")
+                        .label("Select All")
+                        .checked(all_ticked)
+                        .focusable(true)
+                        .w_full()
+                        .h(26.0)
+                        .px(8.0)
+                        .gap(8.0)
+                        .items_center()
+                        .radius(6.0)
+                        .hover(t.hover)
+                        .on_press(move |s: &mut App| {
+                            if all_ticked {
+                                s.filter_pending.clear();
+                            } else {
+                                s.filter_pending = s
+                                    .filter_values(column)
+                                    .into_iter()
+                                    .map(|(v, _)| v)
+                                    .collect();
+                            }
+                        })
+                        .child(check("filter-check-all".to_string(), all_ticked))
+                        .child(text("(Select All)").font(font(13.0, 600.0)).color(t.text)),
+                )
+                .child(
+                    col()
+                        .key("filter-values")
+                        .w_full()
+                        .h(190.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .children(list_rows),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .justify_end()
+                        .child(
+                            button(t, "filter-cancel", "Cancel")
+                                .fill(t.field)
+                                .on_press(|s: &mut App| s.popover = None)
+                                .child(text("Cancel").font(font(12.0, 600.0)).color(t.text)),
+                        )
+                        .child(
+                            button(t, "filter-ok", "OK")
+                                .fill(t.accent)
+                                .on_press(|s: &mut App, tx: &mut Tx| s.apply_filter_dropdown(tx))
+                                .child(text("OK").font(font(12.0, 600.0)).color(t.on_accent)),
+                        ),
+                ),
+        )
+}
+
+/// The shift-cells picker for a partial ⌃−/⌃+ selection.
+fn shift_panel(app: &App, t: &Theme, delete: bool) -> El {
+    use crate::engine::Shift;
+    let choices: [(Shift, &str); 2] = if delete {
+        [
+            (Shift::Up, "Shift cells up"),
+            (Shift::Left, "Shift cells left"),
+        ]
+    } else {
+        [
+            (Shift::Down, "Shift cells down"),
+            (Shift::Right, "Shift cells right"),
+        ]
+    };
+    let radios: Vec<El> = choices
+        .iter()
+        .map(|&(dir, label)| {
+            let on = app.shift_dir == dir;
+            let dot = el()
+                .size(14.0, 14.0)
+                .radius(7.0)
+                .center()
+                .border(1.5, if on { t.accent } else { t.muted })
+                .child(if on {
+                    el().size(7.0, 7.0).radius(3.5).fill(t.accent)
+                } else {
+                    el()
+                });
+            row()
+                .key(format!("shift-{dir:?}"))
+                .role("button")
+                .label(label.to_string())
+                .checked(on)
+                .focusable(true)
+                .w_full()
+                .h(28.0)
+                .px(8.0)
+                .gap(8.0)
+                .items_center()
+                .radius(6.0)
+                .hover(t.hover)
+                .on_press(move |s: &mut App| s.shift_dir = dir)
+                .child(dot)
+                .child(text(label).font(font(13.0, 400.0)).color(t.text))
+        })
+        .collect();
+    panel(t)
+        .key("shift-panel")
+        .role("dialog")
+        .label(if delete {
+            "Delete Cells"
+        } else {
+            "Insert Cells"
+        })
+        .anchored(grid::SCROLLER, Side::Top, Align::Center, 8.0)
+        .on_escape(|s: &mut App, _| s.popover = None)
+        .child(
+            col()
+                .w(230.0)
+                .padding(10.0)
+                .gap(4.0)
+                .child(
+                    text(if delete {
+                        "Delete Cells"
+                    } else {
+                        "Insert Cells"
+                    })
+                    .font(font(13.0, 600.0))
+                    .color(t.text)
+                    .pb(2.0),
+                )
+                .children(radios)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .justify_end()
+                        .pt(6.0)
+                        .child(
+                            button(t, "shift-cancel", "Cancel")
+                                .fill(t.field)
+                                .on_press(|s: &mut App| s.popover = None)
+                                .child(text("Cancel").font(font(12.0, 600.0)).color(t.text)),
+                        )
+                        .child(
+                            button(t, "shift-ok", "OK")
+                                .fill(t.accent)
+                                .on_press(|s: &mut App, tx: &mut Tx| s.apply_shift(tx))
+                                .child(text("OK").font(font(12.0, 600.0)).color(t.on_accent)),
+                        ),
+                ),
+        )
 }
 
 /// The find bar (⌘F): a query field with the match count, steppers, and the

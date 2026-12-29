@@ -16,5 +16,5 @@ pub mod workbook;
 mod tests;
 
 pub use refs::{Pos, Rect, Splice, col_name};
-pub use sheet::{Calc, Cell, HAlign, Sheet, Style, Tint};
+pub use sheet::{Calc, Cell, HAlign, Sheet, Shift, Style, Tint};
 pub use value::{Format, Value};

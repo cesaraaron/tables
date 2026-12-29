@@ -56,8 +56,45 @@ fn strip_height(sheet: &Sheet) -> f32 {
     HEAD_H + first_row(sheet) as f32 * ROW_H
 }
 
+/// Visible rows from the first scrolling row up to (not including) `row`.
+fn disp_before(sheet: &Sheet, row: u32) -> u32 {
+    let first = first_row(sheet);
+    row.saturating_sub(first)
+        - sheet
+            .hidden_rows
+            .range(first..row.min(sheet.rows()))
+            .count() as u32
+}
+
+/// The data row at a display position: the `disp`-th visible row from the
+/// first scrolling row. Hidden rows are stepped over; past the end clamps
+/// to the last row.
+fn row_at_disp(sheet: &Sheet, disp: u32) -> u32 {
+    let first = first_row(sheet);
+    if sheet.hidden_rows.is_empty() {
+        return (first + disp).min(sheet.rows() - 1);
+    }
+    let mut row = first + disp;
+    loop {
+        let landed = first
+            + disp
+            + sheet
+                .hidden_rows
+                .range(first..=row.min(sheet.rows() - 1))
+                .count() as u32;
+        if landed == row {
+            break;
+        }
+        row = landed;
+    }
+    while row < sheet.rows() - 1 && sheet.is_hidden(row) {
+        row += 1;
+    }
+    row.min(sheet.rows() - 1)
+}
+
 fn row_at(sheet: &Sheet, y: f32) -> u32 {
-    ((y / ROW_H).floor().max(0.0) as u32 + first_row(sheet)).min(sheet.rows() - 1)
+    row_at_disp(sheet, (y / ROW_H).floor().max(0.0) as u32)
 }
 
 /// The rows and columns that fall in the viewport.
@@ -110,7 +147,18 @@ pub fn arrow(key: &Key) -> Option<(i32, i32)> {
 pub fn step(sheet: &Sheet, p: Pos, (dc, dr): (i32, i32)) -> Pos {
     let to =
         |at: u32, d: i32, n: u32| (i64::from(at) + i64::from(d)).clamp(0, i64::from(n) - 1) as u32;
-    Pos::new(to(p.col, dc, sheet.cols()), to(p.row, dr, sheet.rows()))
+    // Vertical steps land on visible rows: a filtered-out row is stepped over.
+    let mut row = to(p.row, dr, sheet.rows());
+    if dr > 0 {
+        while row < sheet.rows() - 1 && sheet.is_hidden(row) {
+            row += 1;
+        }
+    } else if dr < 0 {
+        while row > 0 && sheet.is_hidden(row) {
+            row -= 1;
+        }
+    }
+    Pos::new(to(p.col, dc, sheet.cols()), row)
 }
 
 /// Scrolls just far enough to show a cell.
@@ -137,14 +185,16 @@ pub fn reveal(app: &mut App, p: Pos, tx: &mut Tx) {
         x0 + sheet.width(p.col) + hang(p.col, sheet.cols()),
         w - GUTTER,
     );
-    let y = match p.row.checked_sub(first_row(sheet)) {
-        Some(r) => nudge(
+    let y = if p.row >= first_row(sheet) {
+        let d = disp_before(sheet, p.row);
+        nudge(
             sy,
-            r as f32 * ROW_H,
-            (r + 1) as f32 * ROW_H + hang(p.row, sheet.rows()),
+            d as f32 * ROW_H,
+            (d + 1) as f32 * ROW_H + hang(p.row, sheet.rows()),
             h - strip_height(sheet),
-        ),
-        None => sy,
+        )
+    } else {
+        sy
     };
     if [x, y] != [sx, sy] {
         app.scroll.set([x, y]);
@@ -379,15 +429,25 @@ fn context_menu(app: &mut App, at: PointerPress, tx: &mut Tx, zone: Zone) {
 
 /// Which rows a layer of cells shows, and where its first one sits.
 #[derive(Clone, Copy)]
-struct Layer {
+struct Layer<'a> {
     rows: (u32, u32),
     /// The row at y = 0 and the y it starts at.
     origin: (u32, f32),
+    /// Rows a filter hides: display positions compress past them, so a
+    /// hidden row's y is where the next visible row starts.
+    hidden: &'a std::collections::BTreeSet<u32>,
 }
 
-impl Layer {
+impl Layer<'_> {
     fn y(&self, row: u32) -> f32 {
-        (f64::from(row) - f64::from(self.origin.0)) as f32 * ROW_H + self.origin.1
+        let hidden_between = |a: u32, b: u32| self.hidden.range(a..b).count() as i64;
+        let skipped = if row >= self.origin.0 {
+            hidden_between(self.origin.0, row)
+        } else {
+            -hidden_between(row, self.origin.0)
+        };
+        let disp = i64::from(row) - i64::from(self.origin.0) - skipped;
+        disp as f32 * ROW_H + self.origin.1
     }
 }
 
@@ -423,6 +483,7 @@ fn layer(app: &App, t: &Theme, hair: f32, layer: Layer) -> Vec<El> {
         for (p, cell) in sheet
             .cells()
             .range(Pos::new(c, layer.rows.0)..Pos::new(c, layer.rows.1))
+            .filter(|&(p, _)| !sheet.is_hidden(p.row))
         {
             let y = layer.y(p.row);
             if let Some(tint) = cell.style.fill {
@@ -454,6 +515,9 @@ fn layer(app: &App, t: &Theme, hair: f32, layer: Layer) -> Vec<El> {
     }
     // Long text entered left of the view still runs into it.
     for row in layer.rows.0..layer.rows.1 {
+        if sheet.is_hidden(row) {
+            continue;
+        }
         let before = sheet
             .cells()
             .range(Pos::new(0, row)..Pos::new(cols.0, row))
@@ -818,6 +882,26 @@ fn letters(app: &App, t: &Theme) -> Vec<El> {
                 .absolute(x, 0.0)
                 .size(w, HEAD_H),
         );
+        // The filter funnel (⌘⇧L mode on): filled when this column filters.
+        if app.doc().filter_mode {
+            let active = app.doc().filters.contains_key(&c);
+            out.push(
+                el().key(format!("filter-{c}"))
+                    .role("button")
+                    .label(format!("Filter column {}", col_name(c)))
+                    .focusable(true)
+                    .absolute(x + w - 22.0, 0.0)
+                    .size(20.0, HEAD_H)
+                    .center()
+                    .hover(t.hover)
+                    .on_press(move |s: &mut App, _: &mut Tx| s.open_filter_dropdown(c))
+                    .child(text("▼").font(font(9.0, 600.0)).color(if active {
+                        t.accent
+                    } else {
+                        t.muted
+                    })),
+            );
+        }
         x += w;
         out.push(
             el().key(format!("resize-{c}"))
@@ -860,7 +944,7 @@ pub fn view(app: &App, t: &Theme, kit: &Kit, hair: f32) -> El {
     let sheet = app.sheet();
     let sel = app.sel().rect();
     let (width, top) = (col_x(sheet, sheet.cols()), strip_height(sheet));
-    let height = (sheet.rows() - first_row(sheet)) as f32 * ROW_H;
+    let height = disp_before(sheet, sheet.rows()) as f32 * ROW_H;
     let rule = |x: f32, y: f32, w: f32, h: f32, c: Color| el().absolute(x, y).size(w, h).fill(c);
 
     let body = el()
@@ -879,18 +963,26 @@ pub fn view(app: &App, t: &Theme, kit: &Kit, hair: f32) -> El {
             Layer {
                 rows: app.band.rows,
                 origin: (first_row(sheet), 0.0),
+                hidden: &sheet.hidden_rows,
             },
         ));
 
-    let numbers = (app.band.rows.0..app.band.rows.1).map(|r| {
-        let y = (r - first_row(sheet)) as f32 * ROW_H;
+    let mut numbers = Vec::new();
+    let mut y = disp_before(sheet, app.band.rows.0) as f32 * ROW_H;
+    for r in app.band.rows.0..app.band.rows.1 {
+        if sheet.is_hidden(r) {
+            continue;
+        }
         let on = (sel.min.row..=sel.max.row).contains(&r);
-        heading(t, on, (r + 1).to_string())
-            .key(format!("row-{r}"))
-            .label(format!("Row {}", r + 1))
-            .absolute(0.0, y)
-            .size(GUTTER, ROW_H)
-    });
+        numbers.push(
+            heading(t, on, (r + 1).to_string())
+                .key(format!("row-{r}"))
+                .label(format!("Row {}", r + 1))
+                .absolute(0.0, y)
+                .size(GUTTER, ROW_H),
+        );
+        y += ROW_H;
+    }
     let gutter = el()
         .key("gutter")
         .size(GUTTER, height)
@@ -913,6 +1005,7 @@ pub fn view(app: &App, t: &Theme, kit: &Kit, hair: f32) -> El {
         let head = Layer {
             rows: (0, 1),
             origin: (0, HEAD_H),
+            hidden: &sheet.hidden_rows,
         };
         strip = strip
             .child(rule(0.0, HEAD_H - hair, width, hair, t.edge))

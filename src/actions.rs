@@ -69,6 +69,34 @@ impl App {
     pub fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         self.swipe.close();
         let (shift, cmd) = (ev.mods.shift, ev.mods.cmd);
+        // Physical Control is its own modifier on the Mac (elsewhere it is
+        // the primary ⌘, and the Command arms below take it): ⌃⇧L toggles
+        // the filter, ⌃−/⌃+ delete/insert rows, columns or shifted cells.
+        // Ctrl+letters arrive as Text there, not Command, so this runs first.
+        if ev.mods.ctrl && !ev.mods.cmd {
+            let ch = match &ev.key {
+                Key::Command(c) => Some(*c),
+                Key::Text(t) if t.chars().count() == 1 => t.chars().next(),
+                _ => None,
+            };
+            if let Some(ch) = ch {
+                if ch == 'l' && shift {
+                    self.commit(tx);
+                    self.toggle_filter_mode(tx);
+                    return true;
+                }
+                if ch == '-' {
+                    self.commit(tx);
+                    self.delete_keys(tx);
+                    return true;
+                }
+                if ch == '+' || ch == '=' {
+                    self.commit(tx);
+                    self.insert_keys(tx);
+                    return true;
+                }
+            }
+        }
         if let Key::Command(c) = &ev.key {
             // With a sidebar selection, ⌘A selects every visible table
             // instead of every cell; Esc (below) leaves that mode.
@@ -76,6 +104,7 @@ impl App {
                 self.select_all_tables();
                 return true;
             }
+
             let id = match (c, shift) {
                 ('n', false) => "new",
                 ('o', false) => "import",
@@ -85,6 +114,8 @@ impl App {
                 ('f', false) => "find",
                 ('g', false) => "find-next",
                 ('g', true) => "find-prev",
+                ('l', true) => "filter-toggle",
+                ('p', false) => "print",
                 ('+', _) | ('=', false) => "zoom-in",
                 ('-', _) => "zoom-out",
                 ('0', false) => "zoom-reset",
@@ -113,6 +144,15 @@ impl App {
         }
         if tx.text_focused() || self.editing.is_some() {
             return false;
+        }
+        // ⌃↑↓←→ jump to the data edge, ⌃⇧ extends the selection there
+        // (Excel's Ctrl+Arrows; ⌘⇧↑/⌘↓ keep walking sidebar tables below).
+        if ev.mods.ctrl
+            && !ev.mods.cmd
+            && let Some(step) = grid::arrow(&ev.key)
+        {
+            self.jump(step, shift, tx);
+            return true;
         }
         // ⌘↑/⌘↓ walk the sidebar's tables (⇧⌘ extends the selection) instead
         // of jumping around the grid — in Recently Deleted they walk those
@@ -168,6 +208,22 @@ impl App {
         self.popover = None;
         // These leave a cell being edited as it is.
         match id {
+            "print" => {
+                self.popover = Some(Popover::Print);
+                return true;
+            }
+            "filter-toggle" => {
+                self.toggle_filter_mode(tx);
+                return true;
+            }
+            "filter-value" => {
+                self.filter_by_selected(tx);
+                return true;
+            }
+            "filter-clear" => {
+                self.clear_filter(tx);
+                return true;
+            }
             "zoom-in" => {
                 self.zoom_in();
                 return true;
@@ -382,8 +438,84 @@ impl App {
             self.sheet().sort_region(Pos::new(col, sel.active.row))
         };
         if let Some(region) = region {
+            let filtered = !self.doc().filters.is_empty();
             let values = self.calc.values().clone();
             self.change(tx, |s| s.sort(region, col, descending, &values));
+            // Sorting cleared the hidden rows; criteria re-apply over the
+            // new order so the filter the person sees is the one they set.
+            if filtered {
+                self.apply_filters();
+            }
+        }
+    }
+
+    /// Sorts the whole used range by one column (the filter dropdown's
+    /// sort rows), header row pinned.
+    pub fn sort_column(&mut self, col: u32, descending: bool, tx: &mut Tx) {
+        let sheet = self.sheet();
+        let first = if sheet.header { 1 } else { 0 };
+        let used = sheet.used();
+        if used.0 == 0 || used.1 <= first {
+            return;
+        }
+        let region = Rect::new(Pos::new(0, first), Pos::new(used.0 - 1, used.1 - 1));
+        let filtered = !self.doc().filters.is_empty();
+        let values = self.calc.values().clone();
+        self.change(tx, |s| s.sort(region, col, descending, &values));
+        if filtered {
+            self.apply_filters();
+        }
+    }
+
+    /// ⌃−: whole rows/columns selected delete outright; a partial
+    /// selection opens the shift-cells picker.
+    fn delete_keys(&mut self, tx: &mut Tx) {
+        let r = self.sel().rect();
+        let sheet = self.sheet();
+        if r.min.col == 0 && r.max.col + 1 >= sheet.cols() {
+            self.change(tx, |s| {
+                s.splice(Splice {
+                    cols: false,
+                    at: r.min.row,
+                    count: -(r.rows() as i64),
+                });
+            });
+        } else if r.min.row == 0 && r.max.row + 1 >= sheet.rows() {
+            self.change(tx, |s| {
+                s.splice(Splice {
+                    cols: true,
+                    at: r.min.col,
+                    count: -(r.cols() as i64),
+                });
+            });
+        } else {
+            self.open_shift_picker(true);
+        }
+    }
+
+    /// ⌃+: whole rows/columns selected insert above/before; a partial
+    /// selection opens the shift-cells picker.
+    fn insert_keys(&mut self, tx: &mut Tx) {
+        let r = self.sel().rect();
+        let sheet = self.sheet();
+        if r.min.col == 0 && r.max.col + 1 >= sheet.cols() {
+            self.change(tx, |s| {
+                s.splice(Splice {
+                    cols: false,
+                    at: r.min.row,
+                    count: r.rows() as i64,
+                });
+            });
+        } else if r.min.row == 0 && r.max.row + 1 >= sheet.rows() {
+            self.change(tx, |s| {
+                s.splice(Splice {
+                    cols: true,
+                    at: r.min.col,
+                    count: r.cols() as i64,
+                });
+            });
+        } else {
+            self.open_shift_picker(false);
         }
     }
 
@@ -858,8 +990,17 @@ pub fn cell_menu(app: &App) -> PopupMenu {
             ("", ""),
         ],
     );
-    add(
+    let m = add(
         add_sorts(m, app),
+        &[("", ""), ("filter-value", "Filter by Selected Value")],
+    );
+    let m = if app.doc().filter_mode {
+        m.item(PopupItem::new("filter-clear", "Clear Filter"))
+    } else {
+        m
+    };
+    add(
+        m,
         &[
             ("", ""),
             ("clear", "Clear Contents"),

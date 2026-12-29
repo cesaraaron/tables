@@ -33,6 +33,13 @@ pub enum Popover {
     Agents,
     /// The find bar (⌘F): search the open sheet.
     Find,
+    /// The print panel (⌘P).
+    Print,
+    /// A filter column's dropdown, anchored to its header funnel.
+    Filter(u32),
+    /// Shift-cells pickers for partial-selection ⌃− / ⌃+.
+    ShiftDelete,
+    ShiftInsert,
 }
 
 /// Cells on the clipboard, kept so a paste inside the app carries formulas and styles.
@@ -82,6 +89,19 @@ pub struct App {
     pub find_whole: bool,
     /// Search formula text instead of displayed values.
     pub find_formulas: bool,
+    /// The filter dropdown being edited: its column, the allowed values
+    /// ticked in it (pending until OK), and its search field.
+    pub filter_pending_col: Option<u32>,
+    pub filter_pending: Vec<String>,
+    pub filter_search: TextEdit,
+    pub filter_focus_pending: bool,
+    /// The rectangle and direction of an open shift-cells picker (⌃−/⌃+).
+    pub shift_rect: Option<Rect>,
+    pub shift_dir: crate::engine::Shift,
+    /// The print panel's choices, and its header/footer text fields.
+    pub print: crate::print_sheet::PrintSettings,
+    pub print_header: TextEdit,
+    pub print_footer: TextEdit,
     /// The find bar just opened and still owes its field a focus (taken
     /// on the next poll, once the panel is in the tree).
     pub find_focus_pending: bool,
@@ -223,6 +243,15 @@ impl App {
             find_case: false,
             find_whole: false,
             find_formulas: false,
+            filter_pending_col: None,
+            filter_pending: Vec::new(),
+            filter_search: TextEdit::new(""),
+            filter_focus_pending: false,
+            shift_rect: None,
+            shift_dir: crate::engine::Shift::Up,
+            print: crate::print_sheet::PrintSettings::default(),
+            print_header: TextEdit::new(""),
+            print_footer: TextEdit::new("Page &P of &N"),
             find_focus_pending: false,
             sidebar,
             zoom,
@@ -420,6 +449,14 @@ impl App {
         } else {
             self.find_focus_pending = false;
         }
+        if matches!(self.popover, Some(Popover::Filter(_))) {
+            if self.filter_focus_pending {
+                self.filter_focus_pending = false;
+                tx.focus("filter-search", false);
+            }
+        } else {
+            self.filter_focus_pending = false;
+        }
         match self.save_at {
             Some(due) if clock >= due => self.save(),
             Some(due) => tx.wake_at(due),
@@ -471,7 +508,11 @@ impl App {
         };
         let sheet = self.sheet();
         let mut matches = Vec::new();
-        for (&p, cell) in sheet.cells() {
+        for (&p, cell) in sheet
+            .cells()
+            .iter()
+            .filter(|&(p, _)| !sheet.is_hidden(p.row))
+        {
             let haystack = if self.find_formulas {
                 cell.input.to_string()
             } else {
@@ -564,6 +605,182 @@ impl App {
             self.save_at = Some(tx.clock());
         }
         self.save();
+    }
+
+    /// Recomputes which rows the open table's filter criteria hide, from
+    /// the values now showing. The header row (when there is one) always shows.
+    pub fn apply_filters(&mut self) {
+        let hidden: std::collections::BTreeSet<u32> = {
+            let sheet = self.sheet();
+            let first = if sheet.header { 1 } else { 0 };
+            let used = sheet.used().1;
+            let filters = &self.doc().filters;
+            (first..used)
+                .filter(|&row| {
+                    filters.iter().any(|(&col, allowed)| {
+                        !allowed
+                            .iter()
+                            .any(|v| v == &self.calc.display(sheet, Pos::new(col, row)))
+                    })
+                })
+                .collect()
+        };
+        self.doc_mut().sheet.hidden_rows = hidden;
+    }
+
+    /// ⌘⇧L / ⌃⇧L: turn filter mode on (funnels on the header, re-applying
+    /// any saved criteria) or off (criteria and hidden rows cleared).
+    pub fn toggle_filter_mode(&mut self, tx: &mut Tx) {
+        let on = !self.doc().filter_mode;
+        {
+            let doc = self.doc_mut();
+            doc.filter_mode = on;
+            if !on {
+                doc.filters.clear();
+                doc.sheet.hidden_rows.clear();
+            }
+        }
+        if on && !self.doc().filters.is_empty() {
+            self.apply_filters();
+        }
+        self.touched(tx);
+    }
+
+    /// Filters the active cell's column to its displayed value, from the
+    /// cell's right-click menu. Other columns' criteria stay.
+    pub fn filter_by_selected(&mut self, tx: &mut Tx) {
+        let at = self.sel().active;
+        let value = self.calc.display(self.sheet(), at);
+        {
+            let doc = self.doc_mut();
+            doc.filter_mode = true;
+            doc.filters.insert(at.col, vec![value]);
+        }
+        self.apply_filters();
+        self.touched(tx);
+    }
+
+    /// Clears all criteria (rows show again) but leaves filter mode on,
+    /// funnels and all — Excel's Clear in the filter menu.
+    pub fn clear_filter(&mut self, tx: &mut Tx) {
+        {
+            let doc = self.doc_mut();
+            doc.filters.clear();
+            doc.sheet.hidden_rows.clear();
+        }
+        self.touched(tx);
+    }
+
+    /// Clears one column's criterion (its chip's ✕), then re-applies the rest.
+    pub fn clear_filter_column(&mut self, col: u32, tx: &mut Tx) {
+        self.doc_mut().filters.remove(&col);
+        self.apply_filters();
+        self.touched(tx);
+    }
+
+    /// The distinct displayed values in a column over its data rows, with
+    /// counts, in list order: numbers numerically when every value is one,
+    /// blanks last either way.
+    pub fn filter_values(&self, col: u32) -> Vec<(String, usize)> {
+        let sheet = self.sheet();
+        let first = if sheet.header { 1 } else { 0 };
+        let used = sheet.used().1;
+        let mut counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for row in first..used {
+            *counts
+                .entry(self.calc.display(sheet, Pos::new(col, row)))
+                .or_default() += 1;
+        }
+        let numeric = counts
+            .keys()
+            .filter(|v| !v.is_empty())
+            .all(|v| v.parse::<f64>().is_ok());
+        let mut values: Vec<(String, usize)> = counts.into_iter().collect();
+        values.sort_by(|(a, _), (b, _)| {
+            b.is_empty().cmp(&a.is_empty()).then_with(|| {
+                match (a.parse::<f64>(), b.parse::<f64>()) {
+                    (Ok(x), Ok(y)) if numeric => {
+                        x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal)
+                    }
+                    _ => a.cmp(b),
+                }
+            })
+        });
+        values
+    }
+
+    /// Opens a column's filter dropdown with its current criteria ticked
+    /// (or every value, when the column is unfiltered).
+    pub fn open_filter_dropdown(&mut self, col: u32) {
+        self.filter_pending_col = Some(col);
+        self.filter_pending = self.doc().filters.get(&col).cloned().unwrap_or_else(|| {
+            self.filter_values(col)
+                .into_iter()
+                .map(|(v, _)| v)
+                .collect()
+        });
+        self.filter_search = TextEdit::new("");
+        self.popover = Some(Popover::Filter(col));
+        self.filter_focus_pending = true;
+    }
+
+    /// OK in the dropdown: store the ticked values as the column's criterion
+    /// (all values ticked = no criterion), re-apply, and close.
+    pub fn apply_filter_dropdown(&mut self, tx: &mut Tx) {
+        let Some(col) = self.filter_pending_col.take() else {
+            return;
+        };
+        let pending = std::mem::take(&mut self.filter_pending);
+        let all: Vec<String> = self
+            .filter_values(col)
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect();
+        let all_ticked = all.iter().all(|v| pending.contains(v));
+        {
+            let doc = self.doc_mut();
+            doc.filter_mode = true;
+            if all_ticked {
+                doc.filters.remove(&col);
+            } else {
+                doc.filters.insert(col, pending);
+            }
+        }
+        self.popover = None;
+        self.apply_filters();
+        self.touched(tx);
+    }
+
+    /// Opens the shift-cells picker for the current selection (⌃−/⌃+ on a
+    /// partial selection), defaulting to up for delete, down for insert.
+    pub fn open_shift_picker(&mut self, delete: bool) {
+        self.shift_rect = Some(self.sel().rect());
+        self.shift_dir = if delete {
+            crate::engine::Shift::Up
+        } else {
+            crate::engine::Shift::Down
+        };
+        self.popover = Some(if delete {
+            Popover::ShiftDelete
+        } else {
+            Popover::ShiftInsert
+        });
+    }
+
+    /// Applies the picker's shift inside the remembered rectangle and
+    /// closes. Shifting cells scrambles filter positions, so criteria go.
+    pub fn apply_shift(&mut self, tx: &mut Tx) {
+        let Some(rect) = self.shift_rect.take() else {
+            return;
+        };
+        let dir = self.shift_dir;
+        self.popover = None;
+        self.doc_mut().filters.clear();
+        self.change(tx, |s| {
+            s.hidden_rows.clear();
+            s.shift_cells(rect, dir);
+        });
     }
 
     /// Folds or unfolds one workbook group in the sidebar.

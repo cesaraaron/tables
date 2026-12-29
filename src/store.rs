@@ -1,11 +1,9 @@
 //! The tables a person keeps, saved as they work: a preferences file natively, `localStorage` in
 //! a browser.
 
+use std::collections::BTreeMap;
 #[cfg(not(target_arch = "wasm32"))]
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use rune::prefs::Prefs;
 use serde::{Deserialize, Serialize};
@@ -31,6 +29,11 @@ pub struct Doc {
     /// folder — and quitting discards it. Runtime only; a doc that reached
     /// storage is by definition saved.
     pub unsaved_import: bool,
+    /// Whether filter funnels show on the header row (⌘⇧L), and the active
+    /// criteria by column: the displayed values rows must show to stay
+    /// visible. The hidden rows themselves live on the sheet.
+    pub filter_mode: bool,
+    pub filters: BTreeMap<u32, Vec<String>>,
 }
 
 /// The active cell, and the opposite corner of the rectangle selected from it.
@@ -62,6 +65,8 @@ impl Doc {
             sel: Selection::cell(Pos::new(0, 0)),
             group: None,
             unsaved_import: false,
+            filter_mode: false,
+            filters: BTreeMap::new(),
         }
     }
 
@@ -76,6 +81,10 @@ impl Doc {
     }
 }
 
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
 /// A table as written to disk.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Saved {
@@ -83,6 +92,12 @@ pub struct Saved {
     pub modified: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<(u32, Vec<String>)>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub filter_mode: bool,
     header: bool,
     widths: Vec<(u32, f32)>,
     cells: Vec<(u32, u32, String, Style)>,
@@ -94,6 +109,13 @@ impl Saved {
             title: doc.title.clone(),
             modified: doc.modified,
             group: doc.group.clone(),
+            hidden: doc.sheet.hidden().iter().copied().collect(),
+            filters: doc
+                .filters
+                .iter()
+                .map(|(c, values)| (*c, values.clone()))
+                .collect(),
+            filter_mode: doc.filter_mode,
             header: doc.sheet.header,
             widths: doc.sheet.widths().iter().map(|(c, w)| (*c, *w)).collect(),
             cells: doc
@@ -116,6 +138,7 @@ impl Saved {
     pub fn sheet(self) -> Sheet {
         let mut sheet = Sheet::default();
         sheet.header = self.header;
+        sheet.hidden_rows = self.hidden.iter().copied().collect();
         for (col, w) in self.widths {
             sheet.set_width(col, w);
         }
@@ -143,8 +166,11 @@ pub fn load(prefs: &Prefs) -> Option<Vec<Doc>> {
     let docs = ids.split_whitespace().filter_map(|id| {
         let saved = Saved::parse(&prefs.get::<String>(&key(id))?)?;
         let (title, modified, group) = (saved.title.clone(), saved.modified, saved.group.clone());
+        let (filters, filter_mode) = (saved.filters.clone(), saved.filter_mode);
         let mut doc = Doc::new(id.into(), title, modified, saved.sheet());
         doc.group = group;
+        doc.filters = filters.into_iter().collect();
+        doc.filter_mode = filter_mode;
         Some(doc)
     });
     Some(docs.collect())
@@ -239,8 +265,11 @@ pub fn load_deleted(prefs: &mut Prefs, now: i64) -> Vec<Deleted> {
             Some(saved) if now - at < KEEP_MS => {
                 let (title, modified, group) =
                     (saved.title.clone(), saved.modified, saved.group.clone());
+                let (filters, filter_mode) = (saved.filters.clone(), saved.filter_mode);
                 let mut doc = Doc::new(id.into(), title, modified, saved.sheet());
                 doc.group = group;
+                doc.filters = filters.into_iter().collect();
+                doc.filter_mode = filter_mode;
                 kept.push(Deleted { doc, at });
             }
             _ => drop(remove(prefs, id)),
